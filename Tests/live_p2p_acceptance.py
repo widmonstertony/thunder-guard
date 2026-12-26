@@ -3,7 +3,9 @@
 Only talks to 127.0.0.1 and never changes any filter settings. With
 --baseline, prove that the fixture itself can transfer data before attempting
 to verify a block. Otherwise require both a denied reception and our own
-provider's directional verdict, after verifying real metadata receipt.
+provider's directional verdict, after verifying real metadata receipt. With
+--global-bt both loopback endpoints are protected. A sender-side piece block
+can then precede the client-side download check.
 """
 
 import argparse
@@ -46,10 +48,12 @@ def run_pair(control, protected, establishment, direction):
     transcripts = {connector: connected.stdout, listener: sout}
     statuses = {connector: connected.returncode, listener: serve.returncode}
     receiver = "seed" if sending else "client"
-    remote_port = next((line.removeprefix("remote port ") for line in transcripts["client"].splitlines()
-                        if line.startswith("remote port ")), None)
+    def peer_port(role):
+        return next((line.removeprefix("remote port ") for line in transcripts[role].splitlines()
+                     if line.startswith("remote port ")), None)
     return {
-        "direction": direction, "establishment": establishment, "remote_port": remote_port,
+        "direction": direction, "establishment": establishment, "remote_port": peer_port("client"),
+        "seed_remote_port": peer_port("seed"),
         "metadata": "metadata verified" in transcripts["client"]
                     and "metadata receiver confirmed" in transcripts["seed"],
         "file_received": "received file bytes" in transcripts[receiver],
@@ -77,7 +81,7 @@ def events_since(start, process):
     return events
 
 
-def verify(baseline):
+def verify(baseline, global_bt=False):
     start = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     with tempfile.TemporaryDirectory(prefix="p2p-guard-acceptance-") as folder:
         root = Path(folder)
@@ -97,16 +101,23 @@ def verify(baseline):
         if not baseline:
             for attempt in range(4):
                 blocks = events_since(start, protected.name)
+                if global_bt:
+                    blocks.extend(events_since(start, control.name))
                 if len(blocks) >= len(results):
                     break
                 if attempt < 3:
                     time.sleep(0.5)
         for row in results:
-            matching = next((ev for ev in blocks
-                             if ev.get("direction") == row["direction"] and ev.get("reason") == "bt-file"
-                             and ev.get("port") == row["remote_port"]), None)
+            expected = {(protected.name, row["direction"], row["remote_port"])}
+            if global_bt:
+                opposite = "upload" if row["direction"] == "download" else "download"
+                expected.add((control.name, opposite, row["seed_remote_port"]))
+            matching = next((ev for ev in blocks if ev.get("reason") == "bt-file" and ev.get("port")
+                             and (not global_bt or ev.get("detail") == "piece")
+                             and (ev.get("process"), ev.get("direction"), ev.get("port")) in expected), None)
             if matching:
                 blocks.remove(matching)
+                row["blocked_at"] = "client" if matching["process"] == protected.name else "seed"
             row["guard_verdict"] = bool(matching)
             row["passed"] = row["metadata"] and (
                 row["file_received"] if baseline else not row["file_received"] and bool(matching)
@@ -117,6 +128,8 @@ def verify(baseline):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--baseline", action="store_true")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--baseline", action="store_true")
+    mode.add_argument("--global-bt", action="store_true", help="Match a piece block on either protected peer")
     args = parser.parse_args()
-    raise SystemExit(verify(args.baseline))
+    raise SystemExit(verify(args.baseline, args.global_bt))

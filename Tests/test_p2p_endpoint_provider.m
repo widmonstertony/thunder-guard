@@ -102,6 +102,7 @@ int main(void) {
         assert(settingsForSockets().defaultAction == NEFilterActionFilterData);
         NEFilterNewFlowVerdict *inspectBoth = [NEFilterNewFlowVerdict filterDataVerdictWithFilterInbound:YES peekInboundBytes:1
                                                                                        filterOutbound:YES peekOutboundBytes:1];
+        inspectBoth.shouldReport = YES;
         NEFilterSocketFlow *direct = flow(@"192.0.2.15", @"1500", nil);
         same([guard handleNewFlow:direct], inspectBoth);
         same(step(guard, direct, NO, 0, ascii(@"opaque payload")), [NEFilterDataVerdict dropVerdict]);
@@ -184,7 +185,28 @@ int main(void) {
         same([guard handleNewFlow:direct], inspectBoth);
         same(step(guard, direct, NO, 0, ascii(@"ordinary unknown protocol")), [NEFilterDataVerdict allowVerdict]);
         NSUUID *normalID = direct.identifier;
-        assert(guard.sessions[normalID].mode == PGModeDone);
+        assert(guard.sessions[normalID] == nil);
+        same(step(guard, direct, YES, 0, ascii(@"response")), [NEFilterDataVerdict allowVerdict]);
+        same([guard handleOutboundDataCompleteForFlow:direct], [NEFilterDataVerdict allowVerdict]);
+        // No close reports: failures before first byte and ordinary traffic
+        // must not exhaust slots used by a real peer or a new download.
+        assert(sessionLimit == 8192);  // Increasing capacity cannot satisfy this regression.
+        NSUInteger live = guard.sessions.count;
+        for (NSUInteger i = 0; i < 12000; ++i) @autoreleasepool {
+            same([guard handleNewFlow:flow(@"192.0.2.22", @"443", nil)], inspectBoth);
+            NEFilterSocketFlow *web = flow(@"192.0.2.23", @"443", @"test.example.org");
+            same([guard handleNewFlow:web], inspectBoth);
+            same(step(guard, web, NO, 0, ascii(@"GET / HTTP/1.1")), [NEFilterDataVerdict allowVerdict]);
+            same(step(guard, web, YES, 0, ascii(@"HTTP/1.1 200")), [NEFilterDataVerdict allowVerdict]);
+        }
+        assert(guard.sessions.count == live);
+        NEFilterSocketFlow *missingFlow = flow(@"192.0.2.77", @"443", nil);
+        same(step(guard, missingFlow, NO, 0, ascii(@"missingFlow")), [NEFilterDataVerdict dropVerdict]);
+        NEFilterSocketFlow *empty = flow(@"127.0.0.1", @"8080", nil);
+        same([guard handleNewFlow:empty], inspectBoth);
+        same([guard handleInboundDataCompleteForFlow:empty], [NEFilterDataVerdict allowVerdict]);
+        same([guard handleOutboundDataCompleteForFlow:empty], [NEFilterDataVerdict allowVerdict]);
+        assert(![guard.awaitingData objectForKey:empty.identifier]);
 
         // Inherit global policy when no explicit exception exists. Each
         // direction passes a split handshake, passes a metadata message, then
