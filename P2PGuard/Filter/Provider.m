@@ -61,6 +61,7 @@ typedef NS_ENUM(NSUInteger, PGMode) { PGModeEndpoint, PGModeWeb, PGModePeer, PGM
 @property BOOL broadBT;
 @property BOOL preserveByAddress;
 @property BOOL rejected;
+@property unsigned int endedDirections;
 #if PG_STORE
 @property uid_t reportingUser;
 #endif
@@ -77,6 +78,11 @@ typedef NS_ENUM(NSUInteger, PGMode) { PGModeEndpoint, PGModeWeb, PGModePeer, PGM
 
 @interface PGFilterProvider : NEFilterDataProvider
 @property NSMutableDictionary<NSUUID *, PGSession *> *sessions;
+// Active inspection, sockets that have not delivered any bytes and already
+// decided flows have different lifetimes. A late callback may only use a
+// positive verdict for its own flow UUID, never a process-wide exception.
+@property NSCache<NSUUID *, PGSession *> *awaitingData;
+@property NSCache<NSUUID *, NSNumber *> *allowedFlows;
 @property NSCache<NSData *, NSString *> *paths;
 @property NSCache<NSData *, NSString *> *identities;
 @property NSCache<NSString *, NSDictionary *> *dns;
@@ -331,6 +337,14 @@ static NEFilterSettings *settingsForSockets(void) {
     session.reportingUser = flowUser(flow);
 #endif
     @synchronized (self.sessions) {
+        if (!self.allowedFlows) {
+            self.allowedFlows = [NSCache new];
+            self.allowedFlows.countLimit = 65536;
+            self.awaitingData = [NSCache new];
+            self.awaitingData.countLimit = 16384;
+        }
+        [self.allowedFlows removeObjectForKey:flow.identifier];
+        [self.awaitingData removeObjectForKey:flow.identifier];
         if (session.touched >= self.nextReap) {
             self.nextReap = session.touched + 30;
             for (NSUUID *key in self.sessions.allKeys) {
@@ -345,13 +359,13 @@ static NEFilterSettings *settingsForSockets(void) {
             [self logFlow:flow session:session direction:@"connection" reason:@"inspection-capacity"];
             return [NEFilterNewFlowVerdict dropVerdict];
         }
-        self.sessions[flow.identifier] = session;
+        // A failed connect can deliver neither initial bytes nor a close
+        // report. Keep its provisional policy separate from live parsers.
+        [self.awaitingData setObject:session forKey:flow.identifier];
     }
     NEFilterNewFlowVerdict *verdict = [NEFilterNewFlowVerdict filterDataVerdictWithFilterInbound:YES peekInboundBytes:1
                                                                                 filterOutbound:YES peekOutboundBytes:1];
-    // Generic inspection tracks ordinary sockets until the flow closes;
-    // reaping an idle socket can disrupt an unrelated, still-live protocol.
-    if (!inspectIP) verdict.shouldReport = YES;
+    verdict.shouldReport = YES;
 #if PG_STORE
     if ([policy[@"observeLocalFlows"] isEqual:@YES]) {
         verdict.shouldReport = YES;
@@ -385,7 +399,11 @@ static NEFilterSettings *settingsForSockets(void) {
     }
 #endif
     if (report.event == NEFilterReportEventFlowClosed && report.flow.identifier) {
-        @synchronized (self.sessions) { [self.sessions removeObjectForKey:report.flow.identifier]; }
+        @synchronized (self.sessions) {
+            [self.sessions removeObjectForKey:report.flow.identifier];
+            [self.awaitingData removeObjectForKey:report.flow.identifier];
+            [self.allowedFlows removeObjectForKey:report.flow.identifier];
+        }
     }
 }
 
@@ -585,10 +603,29 @@ static NEFilterSettings *settingsForSockets(void) {
     return [NEFilterDataVerdict dataVerdictWithPassBytes:window.base - before peekBytes:stream->identified ? 4 : 1];
 }
 
+- (void)finishInspection:(NEFilterFlow *)flow session:(PGSession *)session {
+    if (session.mode != PGModeDone || session.rejected) return;
+    @synchronized (self.sessions) {
+        if (self.sessions[flow.identifier] != session) return;
+        [self.allowedFlows setObject:@YES forKey:flow.identifier];
+        [self.sessions removeObjectForKey:flow.identifier];
+    }
+}
+
 - (NEFilterDataVerdict *)inspect:(NEFilterFlow *)flow inbound:(BOOL)incoming offset:(NSUInteger)offset data:(NSData *)data {
     PGSession *session;
     @synchronized (self.sessions) {
+        if ([self.allowedFlows objectForKey:flow.identifier]) return [NEFilterDataVerdict allowVerdict];
         session = self.sessions[flow.identifier];
+        if (!session) {
+            session = [self.awaitingData objectForKey:flow.identifier];
+            [self.awaitingData removeObjectForKey:flow.identifier];
+            if (session && self.sessions.count >= sessionLimit) {
+                [self logFlow:flow session:session direction:@"connection" reason:@"inspection-capacity"];
+                return [NEFilterDataVerdict dropVerdict];
+            }
+            if (session) self.sessions[flow.identifier] = session;
+        }
         session.touched = NSProcessInfo.processInfo.systemUptime;
     }
     if (!session) {
@@ -596,40 +633,46 @@ static NEFilterSettings *settingsForSockets(void) {
         // their original pending bytes through without a decision.
         return [NEFilterDataVerdict dropVerdict];
     }
-    NEFilterSocketFlow *socket = (NEFilterSocketFlow *)flow;
     @synchronized (session) {
-        if (session.rejected) return [NEFilterDataVerdict dropVerdict];
-        if (session.mode == PGModeEndpoint) {
-            NSString *host, *port;
-            endpointFor(socket, &host, &port);
-            if ([self hasName:socket endpoint:host]) {
-                session.mode = session.broadBT && socket.socketProtocol == IPPROTO_TCP ? PGModeBT : PGModeDone;
-            } else {
-                session.mode = [self modeFor:socket host:host port:port];
-                if (session.mode == PGModeEndpoint)
-                    session.mode = socket.socketProtocol == IPPROTO_UDP ? PGModeDHT : PGModePeer;
-            }
-        }
-        if (session.mode == PGModeWeb) {
-            PGPeekWindow *window = session->windows[incoming];
-            if (![window receive:data at:offset limit:2 * TG_MAX_FRAME]) {
-                return [self rejectFlow:flow session:session direction:@"connection" reason:@"inspection-offset" detail:@"Incomplete web prefix"];
-            }
-            const uint8_t *bytes = window.bytes.bytes;
-            // Peers can listen on web ports. Inspect both directions so a
-            // handshake or file piece from the server can't bypass the check.
-            if (window.bytes.length && bytes[0] == 19) session.mode = PGModePeer;
-            else if (!incoming) return [self inspectAddress:socket session:session data:window.bytes final:NO];
-            else {
-                return [self rejectFlow:flow session:session direction:@"connection" reason:@"direct-ip" detail:nil];
-            }
-        }
-        if (session.mode == PGModePeer || session.mode == PGModeDHT)
-            return [self inspectPeer:socket session:session inbound:incoming offset:offset data:data];
-        if (session.mode == PGModeBT)
-            return [self inspectStandardBT:flow session:session inbound:incoming offset:offset data:data];
-        return [NEFilterDataVerdict allowVerdict];
+        NEFilterDataVerdict *verdict = [self inspectFlow:flow session:session inbound:incoming offset:offset data:data];
+        [self finishInspection:flow session:session];
+        return verdict;
     }
+}
+- (NEFilterDataVerdict *)inspectFlow:(NEFilterFlow *)flow session:(PGSession *)session
+                             inbound:(BOOL)incoming offset:(NSUInteger)offset data:(NSData *)data {
+    NEFilterSocketFlow *socket = (NEFilterSocketFlow *)flow;
+    if (session.rejected) return [NEFilterDataVerdict dropVerdict];
+    if (session.mode == PGModeEndpoint) {
+        NSString *host, *port;
+        endpointFor(socket, &host, &port);
+        if ([self hasName:socket endpoint:host]) {
+            session.mode = session.broadBT && socket.socketProtocol == IPPROTO_TCP ? PGModeBT : PGModeDone;
+        } else {
+            session.mode = [self modeFor:socket host:host port:port];
+            if (session.mode == PGModeEndpoint)
+                session.mode = socket.socketProtocol == IPPROTO_UDP ? PGModeDHT : PGModePeer;
+        }
+    }
+    if (session.mode == PGModeWeb) {
+        PGPeekWindow *window = session->windows[incoming];
+        if (![window receive:data at:offset limit:2 * TG_MAX_FRAME]) {
+            return [self rejectFlow:flow session:session direction:@"connection" reason:@"inspection-offset" detail:@"Incomplete web prefix"];
+        }
+        const uint8_t *bytes = window.bytes.bytes;
+        // Peers can listen on web ports. Inspect both directions so a
+        // handshake or file piece from the server can't bypass the check.
+        if (window.bytes.length && bytes[0] == 19) session.mode = PGModePeer;
+        else if (!incoming) return [self inspectAddress:socket session:session data:window.bytes final:NO];
+        else {
+            return [self rejectFlow:flow session:session direction:@"connection" reason:@"direct-ip" detail:nil];
+        }
+    }
+    if (session.mode == PGModePeer || session.mode == PGModeDHT)
+        return [self inspectPeer:socket session:session inbound:incoming offset:offset data:data];
+    if (session.mode == PGModeBT)
+        return [self inspectStandardBT:flow session:session inbound:incoming offset:offset data:data];
+    return [NEFilterDataVerdict allowVerdict];
 }
 - (NEFilterDataVerdict *)handleInboundDataFromFlow:(NEFilterFlow *)flow readBytesStartOffset:(NSUInteger)offset readBytes:(NSData *)data {
     return [self reportData:[self inspect:flow inbound:YES offset:offset data:data]];
@@ -648,12 +691,23 @@ static NEFilterSettings *settingsForSockets(void) {
 }
 - (NEFilterDataVerdict *)complete:(NEFilterFlow *)flow inbound:(BOOL)inbound {
     PGSession *session;
-    @synchronized (self.sessions) { session = self.sessions[flow.identifier]; }
+    @synchronized (self.sessions) {
+        if ([self.allowedFlows objectForKey:flow.identifier]) return [NEFilterDataVerdict allowVerdict];
+        session = self.sessions[flow.identifier] ?: [self.awaitingData objectForKey:flow.identifier];
+        session.endedDirections |= inbound ? 1u : 2u;
+        if (session.endedDirections == 3u) {
+            [self.sessions removeObjectForKey:flow.identifier];
+            [self.awaitingData removeObjectForKey:flow.identifier];
+        }
+    }
     if (!session) return [NEFilterDataVerdict dropVerdict];
     @synchronized (session) {
         if (session.rejected) return [NEFilterDataVerdict dropVerdict];
-        if (session.mode == PGModeWeb && !inbound)
-            return [self inspectAddress:(NEFilterSocketFlow *)flow session:session data:NSData.data final:YES];
+        if (session.mode == PGModeWeb && !inbound) {
+            NEFilterDataVerdict *verdict = [self inspectAddress:(NEFilterSocketFlow *)flow session:session data:NSData.data final:YES];
+            [self finishInspection:flow session:session];
+            return verdict;
+        }
         if (session.preserveByAddress && session.mode != PGModeDone && session.mode != PGModeBT)
             return [NEFilterDataVerdict dropVerdict]; // Do not release any incomplete frame on EOF.
     }

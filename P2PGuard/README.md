@@ -1,4 +1,4 @@
-# TonTon P2PGuard · 0.7.1
+# TonTon P2PGuard · 0.7.2
 
 Native macOS monitor and content filter. The host uses SwiftUI and the embedded extension uses Apple's Network Extension API. This target builds with no LuLu source, resources, rules, helper, or login item. The old product and its upstream attribution are preserved in the repository as historical source.
 
@@ -36,6 +36,10 @@ Use a controlled fixture with a known hash. Keep unrelated filters and original 
 The separate BT file rule has a different acceptance test: a controlled peer's file request or transfer should trigger distinct **BT 文件上传** and **BT 文件下载** verdicts. Do not count an address denial as a protocol verdict.
 
 Run `python3 Tests/live_p2p_acceptance.py` on the Mac after enabling the IP rule. It exercises a TCP client and server over loopback without touching the installed Thunder, Mini, or LuLu. It requires both a peer-side result and a matching guard event. Use `--baseline` on an already permissive test system to confirm the fixture can transfer both ways. A passing run still needs a separate real Thunder magnet and cloud test.
+
+When global BT blocking is already enabled, run `python3 Tests/live_p2p_acceptance.py --global-bt`. Both local peers are protected, so the sender can block a piece before the receiving peer sees it. The test checks the process, direction and peer port of the block, verifies metadata exchange, and requires zero file bytes received. It leaves the current policy intact.
+
+Run `python3 -m unittest Tests.test_p2p_guard` to exercise the inspection capacity regression. The provider test omits close reports while creating 12,000 flows without initial data and 12,000 ordinary web flows. Neither group should retain active parser slots. A separate check verifies that genuinely full inspection capacity still rejects protected traffic.
 
 For a change to the all-apps engine, also test a non-Thunder client with the default off, with a per-app block, and with an explicit exemption under the global rule. Keep the opposite peer outside the rule (for example on a second Mac), verify that the client still reads metadata and that ordinary HTTP/TLS still work in the same configuration, and attribute the block to the corresponding app in the UI. A denied connection or a decision recorded against the opposite peer cannot count as a file block for the client.
 

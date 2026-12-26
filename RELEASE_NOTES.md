@@ -1,3 +1,10 @@
+# 0.7.2 — Release completed inspections promptly
+
+- The direct-distribution app and network filter both use build 28. The limit stays at 8,192 active inspections.
+- Connections awaiting their first bytes have a separate cache. A completed inspection releases its slot immediately. Later callbacks can reuse a positive verdict only for the same flow identifier.
+- Regression tests cover 12,000 connections without initial data and 12,000 web connections with close reports omitted. The filter still rejects new protected flows if real inspections occupy every slot.
+- The global BT loopback test verifies the exact endpoint that blocked each file piece while allowing metadata to pass.
+
 # 0.7.1 — Login at startup
 
 - Added a macOS-backed **登录时启动** switch to Settings and a Settings button in the menu-bar popover. System approval and registration errors are shown without reporting a failed change as enabled.
