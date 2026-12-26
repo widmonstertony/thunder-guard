@@ -1,6 +1,7 @@
 # 0.7.2 — Release completed inspections promptly
 
 - The direct-distribution app and network filter both use build 28. The limit stays at 8,192 active inspections.
+- The Mac App Store app and filter use version 0.7.2, build 29. Both editions share the inspection lifecycle fix. Use the TestFlight build for App Review recordings.
 - Connections awaiting their first bytes have a separate cache. A completed inspection releases its slot immediately. Later callbacks can reuse a positive verdict only for the same flow identifier.
 - Regression tests cover 12,000 connections without initial data and 12,000 web connections with close reports omitted. The filter still rejects new protected flows if real inspections occupy every slot.
 - The global BT loopback test verifies the exact endpoint that blocked each file piece while allowing metadata to pass.

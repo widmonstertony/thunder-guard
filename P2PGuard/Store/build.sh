@@ -38,5 +38,5 @@ if [[ -n ${PG_STORE_TEAM:-} ]]; then
 fi
 xcodebuild -project TonTonP2PGuardStore.xcodeproj -scheme TonTonP2PGuardStore \
     -configuration Release -destination 'generic/platform=macOS' -derivedDataPath "$build/Derived" \
-    -archivePath "$build/TonTonP2PGuardStore-0.7.0-Unsigned.xcarchive" \
+    -archivePath "$build/TonTonP2PGuardStore-0.7.2-b29-Unsigned.xcarchive" \
     CODE_SIGNING_ALLOWED=NO ONLY_ACTIVE_ARCH=NO ARCHS='arm64 x86_64' ${team[@]+"${team[@]}"} archive
