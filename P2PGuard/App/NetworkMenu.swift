@@ -398,19 +398,31 @@ struct NetworkMenu: View {
                     }
                 }
             } else {
+#if PG_STORE
+                Label(activity.feedNotice(configured: control.configured), systemImage: "shield.slash")
+                    .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(recent.prefix(20)) { event in
+                    eventRow(event, name: names[event.groupID] ?? event.process).disabled(true)
+                }
+#else
                 Label("尚未收到护栏的拦截数据", systemImage: "clock").foregroundStyle(.secondary)
                     .font(.caption)
+#endif
             }
         }
     }
 
     private var appNames: [String: String] {
+#if PG_STORE
+        return activity.storeCatalog(including: control.policy.appIDs).mapValues(\.name)
+#else
         var names: [String: String] = [:]
         for id in control.policy.appIDs { names["app:" + id] = id }
         for event in activity.events { names[event.groupID] = event.appID == GuardPolicy.thunderID ? "迅雷" : event.process }
         for item in activity.processes { names[item.groupID] = item.name }
         for app in activity.runningApps { names[app.id] = app.name }
         return names
+#endif
     }
 
     private func counter(_ kind: VerdictKind, count: Int) -> some View {

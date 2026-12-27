@@ -1,7 +1,13 @@
 # 0.7.2 — Release completed inspections promptly
 
 - The direct-distribution app and network filter both use build 28. The limit stays at 8,192 active inspections.
-- The Mac App Store app and filter use version 0.7.2, build 29. Both editions share the inspection lifecycle fix. Use the TestFlight build for App Review recordings.
+- The Mac App Store app and filter use version 0.7.2, build 37. The two XPC peers validate Apple distribution signatures, the team and the exact application identity after TestFlight re-signing.
+- Store observation leaves ordinary Internet connections on system statistics. Supplemental counting uses bounded byte windows only on non-delegated loopback TCP connections from apps explicitly set to allow BT files. Right-click a connection to see recent anonymized byte counts. Supplemented counts are marked as observed lower bounds.
+- For short local TCP downloads the Store filter checks for missing trailing bytes using the matching local sender’s system counter. The diagnostic preserves the original callback counts and shows any correction separately.
+- The Store filter sends a Boolean closed flag for every flow. The app also accepts numeric 0 and 1 from build 32 so active connections can appear alongside closed connections and BT verdicts.
+- Store traffic accounting preserves each direction’s cumulative maximum and counts delayed short-flow reports once. Closed connections with only zero counts are flagged for verification.
+- Store views use the source app name for delegated connections, including DNS. Traffic charts and menu rates track each flow separately, even when apps share a system process.
+- Store views distinguish a disconnected feed from zero blocks. During interruptions, retained entries show their last update time. Store acceptance checks real loopback transfers against fresh verdicts in the main window.
 - Connections awaiting their first bytes have a separate cache. A completed inspection releases its slot immediately. Later callbacks can reuse a positive verdict only for the same flow identifier.
 - Regression tests cover 12,000 connections without initial data and 12,000 web connections with close reports omitted. The filter still rejects new protected flows if real inspections occupy every slot.
 - The global BT loopback test verifies the exact endpoint that blocked each file piece while allowing metadata to pass.

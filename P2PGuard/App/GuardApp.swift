@@ -122,6 +122,9 @@ private struct Sample: Identifiable {
 private struct DisplayedConnection {
     let socket: AppConnection
     let appName: String
+#if PG_STORE
+    var via: String?
+#endif
 }
 
 private struct GuardDashboard: View {
@@ -130,7 +133,9 @@ private struct GuardDashboard: View {
     @State private var selection: Selection? = .all
     @State private var mode: ViewMode = .connections
     @State private var search = ""
+#if !PG_STORE
     @State private var previous: [Int32: Totals] = [:]
+#endif
     @State private var history: [Sample] = []
     @State private var confirmIP = false
     @State private var showPolicy = false
@@ -139,9 +144,17 @@ private struct GuardDashboard: View {
     @State private var choosingApp = false
     @State private var appPickerMessage: String?
     @AppStorage("watchedApps") private var watchedApps = ""
+#if PG_STORE
+    @State private var countDiagnostic: String?
+#endif
+#if !PG_STORE
     private struct Totals { var received: Int64 = 0; var sent: Int64 = 0 }
+#endif
 
     private var catalog: [String: MonitoredApp] {
+#if PG_STORE
+        return activity.storeCatalog(including: control.policy.appIDs.union(watchedIDs))
+#else
         var result: [String: MonitoredApp] = [:]
         for app in activity.runningApps { result[app.id] = app }
         for process in activity.processes {
@@ -165,6 +178,7 @@ private struct GuardDashboard: View {
         for id in control.policy.appIDs.union(watchedIDs) { offline(id, group: "app:" + id, fallback: id) }
         for event in visibleEvents { offline(event.appID, group: event.groupID, fallback: event.process) }
         return result
+#endif
     }
     private var selectedApp: MonitoredApp? {
         if case .app(let id) = selection { return catalog[id] }
@@ -180,6 +194,9 @@ private struct GuardDashboard: View {
             appPickerMessage = "请选择一个 macOS 应用。"
             return
         }
+#if PG_STORE
+        activity.rememberStoreName(StoreAppIdentityResolver.displayName(bundle, url: url), for: id)
+#endif
         watchedApps = watchedIDs.union([id]).sorted().joined(separator: "\n")
         search = ""
         selection = .app("app:" + id)
@@ -211,7 +228,12 @@ private struct GuardDashboard: View {
             let name = apps[process.groupID]?.name ?? process.name
             let matching = matches(name, process.appID ?? "")
             return process.connections.filter { matching || matches($0.endpoint) }.map {
+#if PG_STORE
+                DisplayedConnection(socket: $0, appName: name,
+                                    via: process.isDelegated == true && process.name != name ? process.name : nil)
+#else
                 DisplayedConnection(socket: $0, appName: name)
+#endif
             }
         }.sorted { $0.socket.received + $0.socket.sent > $1.socket.received + $1.socket.sent }
     }
@@ -261,6 +283,9 @@ private struct GuardDashboard: View {
                             .contextMenu {
                                 if let id = app.appID, watchedIDs.contains(id) {
                                     Button("从关注列表移除") {
+#if PG_STORE
+                                        activity.rememberStoreName(nil, for: id)
+#endif
                                         watchedApps = watchedIDs.subtracting([id]).sorted().joined(separator: "\n")
                                     }
                                 }
@@ -319,10 +344,18 @@ private struct GuardDashboard: View {
                     try? await Task.sleep(for: .seconds(3))
                 }
             }
+#if PG_STORE
+            .onReceive(activity.$storeTraffic.dropFirst()) { recordSample(from: $0) }
+#else
             .onReceive(activity.$processes) { recordSample(from: $0) }
+#endif
             .onChange(of: selection) { _, _ in
                 showPolicy = false; region = nil; verdictKind = nil
+#if PG_STORE
+                history = []
+#else
                 history = []; previous = [:]; recordSample()
+#endif
             }
             .confirmationDialog("限制迅雷的 IP 位址连接？", isPresented: $confirmIP, titleVisibility: .visible) {
                 Button("启用 IP 位址规则") { change { $0.thunderIP = true } }
@@ -361,6 +394,14 @@ private struct GuardDashboard: View {
         }
     }
 
+    private var reportsAvailable: Bool {
+#if PG_STORE
+        activity.blockFeedAvailable && control.configured
+#else
+        activity.blockFeedAvailable
+#endif
+    }
+
     private var inspector: some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -374,7 +415,7 @@ private struct GuardDashboard: View {
                 ForEach(ViewMode.allCases, id: \.self) { Text($0.rawValue).tag($0) }
             }.pickerStyle(.segmented).labelsHidden()
             if mode == .blocked {
-                if activity.blockFeedAvailable {
+                if reportsAvailable {
                     HStack(spacing: 6) {
                         ForEach(VerdictKind.allCases, id: \.self) { kind in
                             verdictCount(kind, events.filter(kind.includes).count)
@@ -382,9 +423,19 @@ private struct GuardDashboard: View {
                     }
                     eventList(events.filter { verdictKind?.includes($0) != false })
                     Text("近 10 分钟 · 只显示本版护栏的拦截").font(.caption2).foregroundStyle(.secondary)
+#if PG_STORE
+                        .accessibilityIdentifier("store.feed.connected.\(activity.lastSnapshot?.timeIntervalSince1970 ?? 0)")
+#endif
                 } else {
+#if PG_STORE
+                    Label(activity.feedNotice(configured: control.configured), systemImage: "shield.slash")
+                        .font(.caption).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                    if !events.isEmpty { eventList(events).disabled(true) }
+                    else { Spacer() }
+#else
                     ContentUnavailableView("尚未收到拦截记录", systemImage: "shield.slash",
                                            description: Text("记录来源未连接，无法判断拦截次数。"))
+#endif
                 }
 #if PG_STORE
                 if activity.legacyDashboardRunning {
@@ -421,7 +472,7 @@ private struct GuardDashboard: View {
             Toggle("观察连接和 App 流量", isOn: Binding(get: { control.observing }, set: {
                 control.change(to: control.policy, observe: $0)
             })).toggleStyle(.switch).disabled(control.busy)
-            Text("开启后，扩展在本机提供连接统计。关闭后，已选择的拦截规则仍然有效。")
+            Text("观察使用系统流量统计。仅对设为「不拦截 BT 文件」的 App 与本机的 TCP 连接，额外核对偏移和长度，不保存内容。关闭观察不影响拦截规则。")
                 .font(.caption).foregroundStyle(.secondary)
             Divider()
 #endif
@@ -469,7 +520,13 @@ private struct GuardDashboard: View {
     private var connectionList: some View {
         Group {
             if connections.isEmpty {
+#if PG_STORE
+                let hint = !control.observing ? "在设置中开启「观察连接和 App 流量」后显示。"
+                    : activity.status ?? "有新的网络活动时会更新。"
+                ContentUnavailableView("暂无可见连接", systemImage: "network", description: Text(hint))
+#else
                 ContentUnavailableView("暂无可见连接", systemImage: "network", description: Text(activity.status ?? "有新的网络活动时会更新。"))
+#endif
             } else {
                 List(Array(connections.enumerated()), id: \.offset) { _, item in
                     let socket = item.socket
@@ -479,14 +536,46 @@ private struct GuardDashboard: View {
                             if selection == .all || selection == nil {
                                 Text(item.appName).font(.caption).foregroundStyle(.secondary).lineLimit(1)
                             }
+#if PG_STORE
+                            if let via = item.via {
+                                Text("经由 " + via).font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+                            }
+#endif
                         }
                         Spacer()
                         VStack(alignment: .trailing, spacing: 3) {
                             Text(socket.protocolName.uppercased()).font(.caption2)
+#if PG_STORE
+                            if socket.zeroClose {
+                                Text("关闭时仅报告零值").font(.caption).foregroundStyle(.secondary)
+                                    .help("系统未报告非零字节数，无法确认实际传输量。")
+                            } else {
+                                Text("↓ \(bytes(socket.received))  ↑ \(bytes(socket.sent))").font(.caption)
+                                    .help(socket.counterRegressed ? "系统报告的累计字节数曾回退，已分别保留收发最大值。" : "累计收发字节数")
+                                if socket.supplemented {
+                                    Text("回调补计 · 已观察下限").font(.caption2)
+                                }
+                            }
+#else
                             Text("↓ \(bytes(socket.received))  ↑ \(bytes(socket.sent))").font(.caption)
+#endif
                         }.fixedSize().foregroundStyle(.secondary)
                     }.font(.callout.monospacedDigit()).padding(.vertical, 2)
+#if PG_STORE
+                    .contextMenu {
+                        if let detail = socket.countDiagnostic {
+                            Button("查看脱敏计数") { countDiagnostic = detail }
+                        }
+                    }
+#endif
                 }.listStyle(.inset)
+#if PG_STORE
+                .alert("脱敏计数", isPresented: Binding(get: { countDiagnostic != nil }, set: {
+                    if !$0 { countDiagnostic = nil }
+                })) { Button("完成") { countDiagnostic = nil } } message: {
+                    Text(countDiagnostic ?? "")
+                }
+#endif
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
@@ -512,11 +601,25 @@ private struct GuardDashboard: View {
                         Text(Date(timeIntervalSince1970: event.timestamp), format: .dateTime.hour().minute().second())
                             .foregroundStyle(.secondary).font(.caption.monospacedDigit())
                     }.padding(.vertical, 3)
+#if PG_STORE
+                    .accessibilityElement(children: .contain)
+                    .accessibilityIdentifier("store.block.\(event.app).\(event.timestamp)")
+#endif
                 }.listStyle(.plain).scrollContentBackground(.hidden)
             }
         }.frame(maxWidth: .infinity, maxHeight: .infinity)
     }
     private func bytes(_ count: Int64) -> String { ByteCountFormatter.string(fromByteCount: count, countStyle: .file) }
+#if PG_STORE
+    private func recordSample(from sample: StoreTrafficSample) {
+        guard sample.elapsed > 0 else { history = []; return }
+        let group: String?
+        if case .app(let id) = selection { group = id } else { group = nil }
+        let delta = sample.total(for: group)
+        history.append(Sample(received: delta.down, sent: delta.up))
+        if history.count > 40 { history.removeFirst(history.count - 40) }
+    }
+#else
     private func recordSample(from latest: [NetworkProcess]? = nil) {
         var next: [Int32: Totals] = [:]
         var delta = Totals()
@@ -536,4 +639,5 @@ private struct GuardDashboard: View {
         history.append(Sample(received: Double(delta.received), sent: Double(delta.sent)))
         if history.count > 40 { history.removeFirst(history.count - 40) }
     }
+#endif
 }

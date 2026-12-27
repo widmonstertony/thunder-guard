@@ -15,6 +15,41 @@
 #if PG_STORE
 #import "../Store/StoreFeed.h"
 
+// Only for explicitly allowed, non-delegated TCP on the local machine.
+// Keep every pass + peek inside a small absolute range per direction.
+// A short write can close before the next peek takes effect. Request the
+// bounded prefix up front, then subtract every pass from the same budget.
+static const NSUInteger meterLimit = 256 * 1024;
+static const NSUInteger meterCallbackLimit = 128;
+@interface PGStoreMeter : NSObject
+@property uid_t user;
+@property NSDictionary *owner;
+@property NSUInteger received, sent, callbacks, ended;
+@property NSUInteger passedIn, passedOut;
+@property NSMutableArray<NSArray<NSNumber *> *> *callbackTrace;
+@property BOOL finished;
+@end
+@implementation PGStoreMeter
+@end
+
+typedef NS_ENUM(NSUInteger, PGCountEvent) {
+    PGCountStart, PGCountPass, PGCountEOF, PGCountInvalid, PGCountLimit,
+    PGCountStats, PGCountClose, PGCountTail
+};
+
+// QA loopback only. Keep a bounded numeric history in the owner-scoped
+// snapshot. No identifiers, timestamps, endpoints, or application bytes.
+static void traceMeter(PGStoreMeter *m, NSUInteger direction, NSUInteger offset, NSUInteger length,
+                       NSUInteger pass, NSUInteger peek, PGCountEvent reason) {
+    NSMutableArray *events = m.callbackTrace;
+    if (!events) return;
+    NSUInteger seq = [events.lastObject[0] unsignedIntegerValue] + 1;
+    if (events.count >= 32) [events removeObjectAtIndex:0];
+    [events addObject:@[@(seq), @(direction), offset <= meterLimit ? @(offset) : @(-1),
+                        length <= meterLimit ? @(length) : @(-1), @(pass), @(peek),
+                        @(reason), @(m.received), @(m.sent)]];
+}
+
 static NSData *userToken(NEFilterFlow *flow) {
     return flow.sourceProcessAuditToken.length == sizeof(audit_token_t) ? flow.sourceProcessAuditToken : flow.sourceAppAuditToken;
 }
@@ -83,6 +118,17 @@ typedef NS_ENUM(NSUInteger, PGMode) { PGModeEndpoint, PGModeWeb, PGModePeer, PGM
 // positive verdict for its own flow UUID, never a process-wide exception.
 @property NSCache<NSUUID *, PGSession *> *awaitingData;
 @property NSCache<NSUUID *, NSNumber *> *allowedFlows;
+#if PG_STORE
+@property NSCache<NSUUID *, NSDictionary *> *observedOwners;
+// Do not evict a live pass decision. At capacity new flows use system reports alone.
+@property NSMutableDictionary<NSUUID *, PGStoreMeter *> *meters;
+// A terminal allow may never be followed by a close report. Only these
+// finished counters may be evicted under memory pressure.
+@property NSCache<NSUUID *, PGStoreMeter *> *finishedMeters;
+// A close can race queued callbacks. Retain only a bounded numeric
+// decision and counters, without endpoints or application identity.
+@property NSCache<NSUUID *, PGStoreMeter *> *closedMeters;
+#endif
 @property NSCache<NSData *, NSString *> *paths;
 @property NSCache<NSData *, NSString *> *identities;
 @property NSCache<NSString *, NSDictionary *> *dns;
@@ -156,6 +202,15 @@ static NEFilterSettings *settingsForSockets(void) {
 @implementation PGFilterProvider
 - (void)startFilterWithCompletionHandler:(void (^)(NSError *))done {
     self.sessions = [NSMutableDictionary new];
+#if PG_STORE
+    self.meters = [NSMutableDictionary new];
+    self.finishedMeters = [NSCache new];
+    self.finishedMeters.countLimit = 2048;
+    self.closedMeters = [NSCache new];
+    self.closedMeters.countLimit = 2048;
+    self.observedOwners = [NSCache new];
+    self.observedOwners.countLimit = 4096;
+#endif
     self.paths = [NSCache new];
     self.paths.countLimit = 2048;
     self.identities = [NSCache new];
@@ -181,6 +236,12 @@ static NEFilterSettings *settingsForSockets(void) {
 
 - (void)stopFilterWithReason:(NEProviderStopReason)reason completionHandler:(void (^)(void))done {
 #if PG_STORE
+    @synchronized (self.meters) {
+        [self.meters removeAllObjects];
+        [self.finishedMeters removeAllObjects];
+        [self.closedMeters removeAllObjects];
+    }
+    [self.observedOwners removeAllObjects];
     [[PGStoreFeedServer shared] reset];
 #endif
     done();
@@ -285,20 +346,247 @@ static NEFilterSettings *settingsForSockets(void) {
     return result;
 }
 
+#if PG_STORE
+// Keep the source application distinct from a process creating its socket.
+// Resolve short-lived clients while their audit tokens are still live.
+- (NSDictionary *)observedOwner:(NEFilterFlow *)flow {
+    NSData *source = flow.sourceAppAuditToken;
+    NSData *process = flow.sourceProcessAuditToken;
+    BOOL known = source.length == sizeof(audit_token_t) && process.length == sizeof(audit_token_t);
+    BOOL delegated = known && ![source isEqualToData:process];
+    NSString *path = [self thunderPath:process] ?: [self thunderPath:source];
+    NSString *app = path ? thunderID : [self applicationID:source];
+    if (!app && !delegated) app = [self applicationID:process];
+    NSString *name = [self processName:process] ?: path.lastPathComponent ?: app ?: @"未知进程";
+    NSMutableDictionary *owner = [@{@"pid": @(processID(flow)), @"app": app ?: @"", @"name": name} mutableCopy];
+    if (known) owner[@"isDelegated"] = @(delegated);
+    return owner;
+}
+
+// Capture a loopback-only TCP tuple for an in-memory same-user join.
+// The local port may be assigned after handleNewFlow. Retry at report time.
+static NSArray *loopbackTuple(NEFilterSocketFlow *flow, NSString *host, NSString *port) {
+    if (flow.socketProtocol != IPPROTO_TCP || flow.socketType != SOCK_STREAM ||
+        !([host isEqual:@"127.0.0.1"] || [host isEqual:@"::1"]) || !port.intValue) return nil;
+    NSString *local = nil;
+    NSUInteger number = 0;
+    if (@available(macOS 15.0, *)) {
+        nw_endpoint_t ep = flow.localFlowEndpoint;
+        if (ep && nw_endpoint_get_type(ep) == nw_endpoint_type_address) {
+            const struct sockaddr *addr = nw_endpoint_get_address(ep);
+            char ip[NI_MAXHOST];
+            if (addr && !getnameinfo(addr, addr->sa_len, ip, sizeof ip, NULL, 0, NI_NUMERICHOST)) {
+                local = normalizedAddress(@(ip));
+                number = nw_endpoint_get_port(ep);
+            }
+        }
+    }
+    if (!local || !number) {
+        NWHostEndpoint *ep = (NWHostEndpoint *)flow.localEndpoint;
+        if ([ep isKindOfClass:NWHostEndpoint.class]) {
+            local = normalizedAddress(ep.hostname);
+            number = ep.port.integerValue;
+        }
+    }
+    if (![local isEqual:host] || !number || number > 65535 || number == (NSUInteger)port.integerValue) return nil;
+    return @[host, @(number), @(port.integerValue)];
+}
+
+- (NSDictionary *)observeFlow:(NEFilterFlow *)flow {
+    if (!flow.identifier) return nil;
+    NSMutableDictionary *owner = [[self observedOwner:flow] mutableCopy];
+    owner[@"startedAt"] = @(NSProcessInfo.processInfo.systemUptime);
+    NSString *host, *port;
+    endpointFor((NEFilterSocketFlow *)flow, &host, &port);
+    NSString *address = normalizedAddress(host);
+    if (address.length && port.length) {
+        owner[@"host"] = address;
+        owner[@"port"] = port;
+        NSArray *tuple = loopbackTuple((NEFilterSocketFlow *)flow, address, port);
+        if (tuple) owner[@"_tuple"] = tuple;
+    }
+    [self.observedOwners setObject:owner forKey:flow.identifier];
+    return owner;
+}
+
+- (void)publishFlow:(NEFilterSocketFlow *)flow report:(NEFilterReport *)report meter:(PGStoreMeter *)meter {
+    uid_t user = flowUser(flow);
+    if (meter && user != (uid_t)-1 && user != meter.user) return;
+    if (meter) user = meter.user;
+    if (user == (uid_t)-1) return;
+    NSDictionary *owner = meter.owner ?: [self.observedOwners objectForKey:flow.identifier] ?: [self observedOwner:flow];
+    NSMutableDictionary *row = [owner mutableCopy];
+    if (!row[@"host"]) {
+        NSString *host, *port;
+        endpointFor(flow, &host, &port);
+        NSString *address = normalizedAddress(host);
+        if (!address.length || !port.length) return;
+        row[@"host"] = address;
+        row[@"port"] = port;
+    }
+    if (!row[@"_tuple"]) {
+        NSArray *tuple = loopbackTuple(flow, row[@"host"], row[@"port"]);
+        if (tuple) row[@"_tuple"] = tuple;
+    }
+    if (meter) row[@"_meter"] = @YES;
+    row[@"id"] = flow.identifier.UUIDString;
+    row[@"proto"] = flow.socketProtocol == IPPROTO_TCP ? @"TCP" : @"UDP";
+    row[@"closed"] = (report ? report.event == NEFilterReportEventFlowClosed : meter.ended == 3) ? @YES : @NO;
+    row[@"received"] = @(report.bytesInboundCount);
+    row[@"sent"] = @(report.bytesOutboundCount);
+    if (meter.callbackTrace) {
+        if (report) traceMeter(meter, 0, 0, 0, 0, 0,
+                               report.event == NEFilterReportEventFlowClosed ? PGCountClose : PGCountStats);
+        row[@"callbackTrace"] = [meter.callbackTrace copy];
+    }
+    [[PGStoreFeedServer shared] recordFlow:flow.identifier forUser:user fields:row
+        measured:meter ? @[@(meter.received), @(meter.sent)] : nil provisional:!report];
+}
+
+- (PGStoreMeter *)meterFor:(NSUUID *)identifier {
+    if (!identifier) return nil;
+    @synchronized (self.meters) {
+        return self.meters[identifier] ?: [self.finishedMeters objectForKey:identifier];
+    }
+}
+
+- (void)finishMeter:(PGStoreMeter *)meter identifier:(NSUUID *)identifier {
+    meter.finished = YES;
+    @synchronized (self.meters) {
+        if (self.meters[identifier] != meter) return;
+        [self.finishedMeters setObject:meter forKey:identifier];
+        [self.meters removeObjectForKey:identifier];
+    }
+}
+
+// Never infer a missing tail from the peek window or an expected payload.
+// Only extend contiguous measured ranges. The feed rejects expired rows.
+- (void)updateTail:(PGStoreMeter *)m identifier:(NSUUID *)identifier inbound:(BOOL)inbound
+            offset:(NSUInteger)offset length:(NSUInteger)length {
+    NSUInteger count = inbound ? m.received : m.sent;
+    if (m.callbacks >= meterCallbackLimit || offset > count || offset >= meterLimit ||
+        length > meterLimit - offset || offset + length <= count) return;
+    m.callbacks++;
+    if (inbound) m.received = offset + length;
+    else m.sent = offset + length;
+    traceMeter(m, inbound ? 1 : 2, offset, length, 0, 0, PGCountTail);
+    NSDictionary *fields = m.callbackTrace ? @{@"callbackTrace": [m.callbackTrace copy]} : @{};
+    [[PGStoreFeedServer shared] recordFlow:identifier forUser:m.user fields:fields
+        measured:@[@(m.received), @(m.sent)] provisional:YES];
+}
+
+// The framework supplies absolute offsets. Replayed/overlapping ranges must
+// not count twice. Pass immediately, including when observation is turned off.
+- (NEFilterDataVerdict *)meterFlow:(NEFilterFlow *)flow inbound:(BOOL)inbound
+                            offset:(NSUInteger)offset length:(NSUInteger)length eof:(BOOL)eof {
+    PGStoreMeter *meter = [self meterFor:flow.identifier];
+    if (!meter) {
+        PGStoreMeter *closed = flow.identifier ? [self.closedMeters objectForKey:flow.identifier] : nil;
+        if (!closed) return nil;
+        @synchronized (closed) {
+            if (!eof && length && [self.filterConfiguration.vendorConfiguration[@"observeLocalFlows"] isEqual:@YES]) {
+                uid_t uid = flowUser(flow);
+                if (uid == closed.user || uid == (uid_t)-1)
+                    [self updateTail:closed identifier:flow.identifier inbound:inbound offset:offset length:length];
+            }
+        }
+        return [NEFilterDataVerdict allowVerdict];
+    }
+    @synchronized (meter) {
+        if (!eof && length && (meter.ended & (inbound ? 1u : 2u)) &&
+            [self.filterConfiguration.vendorConfiguration[@"observeLocalFlows"] isEqual:@YES]) {
+            [self updateTail:meter identifier:flow.identifier inbound:inbound offset:offset length:length];
+            return [self reportData:[NEFilterDataVerdict allowVerdict]];
+        }
+        if (meter.finished) return [self reportData:[NEFilterDataVerdict allowVerdict]];
+        if (![self.filterConfiguration.vendorConfiguration[@"observeLocalFlows"] isEqual:@YES]) {
+            meter.received = meter.sent = 0;
+            meter.callbackTrace = nil;
+            [self finishMeter:meter identifier:flow.identifier];
+            return [self reportData:[NEFilterDataVerdict allowVerdict]];
+        }
+        NSUInteger direction = inbound ? 1u : 2u;
+        PGCountEvent reason = eof ? PGCountEOF : PGCountInvalid;
+        if (eof) {
+            meter.ended |= direction;
+        } else {
+            NSUInteger before = inbound ? meter.received : meter.sent;
+            // Validate before subtraction or addition. Abandon accounting on
+            // malformed ranges; observation must never deny or stall a stream.
+            if (!(meter.ended & direction) && length > 0 && offset <= before &&
+                offset < meterLimit && length <= meterLimit - offset) {
+                NSUInteger end = MAX(before, offset + length);
+                if (inbound) meter.received = end;
+                else meter.sent = end;
+                // Replayed ranges do not increase measured counts, but each
+                // pass still consumes verdict budget. Bound both positions.
+                NSUInteger passed = inbound ? meter.passedIn : meter.passedOut;
+                reason = PGCountLimit;
+                if (++meter.callbacks < meterCallbackLimit && length < meterLimit - passed && end < meterLimit) {
+                    passed += length;
+                    if (inbound) meter.passedIn = passed;
+                    else meter.passedOut = passed;
+                    NSUInteger peek = meterLimit - MAX(end, passed);
+                    traceMeter(meter, direction, offset, length, length, peek, PGCountPass);
+                    return [self reportData:[NEFilterDataVerdict dataVerdictWithPassBytes:length peekBytes:peek]];
+                }
+            }
+        }
+        traceMeter(meter, direction, offset, length, 0, 0, reason);
+        [self publishFlow:(NEFilterSocketFlow *)flow report:nil meter:meter];
+        // All bytes in this direction already passed at EOF. Keep the counts
+        // available for a later report or a callback for the opposite half.
+        if (!eof || meter.ended == 3) [self finishMeter:meter identifier:flow.identifier];
+        return [self reportData:[NEFilterDataVerdict allowVerdict]];
+    }
+}
+#endif
+
 - (NEFilterNewFlowVerdict *)pass:(NEFilterFlow *)flow {
     NEFilterNewFlowVerdict *verdict = [NEFilterNewFlowVerdict allowVerdict];
 #if PG_STORE
+    NSDictionary *policy = self.filterConfiguration.vendorConfiguration;
     if ([flow isKindOfClass:NEFilterSocketFlow.class] &&
         ([(NEFilterSocketFlow *)flow socketProtocol] == IPPROTO_TCP || [(NEFilterSocketFlow *)flow socketProtocol] == IPPROTO_UDP) &&
-        [self.filterConfiguration.vendorConfiguration[@"observeLocalFlows"] isEqual:@YES]) {
+        [policy[@"observeLocalFlows"] isEqual:@YES]) {
+        NSDictionary *owner = [self observeFlow:flow];
+        // The default and every off-machine destination retain allowVerdict.
+        // Standalone observation is never a reason to inspect Internet traffic.
+        NSString *host = owner[@"host"]; // normalized numeric address only
+        NSString *app = owner[@"app"];
+        NSDictionary *rules = policy[@"appBTOverrides"];
+        uid_t user = flowUser(flow);
+        if (([host isEqual:@"127.0.0.1"] || [host isEqual:@"::1"]) &&
+            [rules isKindOfClass:NSDictionary.class] && app.length && [rules[app] isEqual:@"allow"] &&
+            [owner[@"isDelegated"] isEqual:@NO] && ![app hasPrefix:guardPrefix] &&
+            user != (uid_t)-1 && [(NEFilterSocketFlow *)flow socketProtocol] == IPPROTO_TCP &&
+            [(NEFilterSocketFlow *)flow socketType] == SOCK_STREAM) {
+            @synchronized (self.meters) {
+                if (self.meters && self.meters.count < 2048) {
+                    PGStoreMeter *meter = [PGStoreMeter new];
+                    meter.user = user;
+                    meter.owner = owner;
+                    if ([app isEqual:@"org.thunderguard.qa.peer-app"]) {
+                        meter.callbackTrace = [NSMutableArray new];
+                        traceMeter(meter, 0, 0, 0, 0, meterLimit, PGCountStart);
+                    }
+                    self.meters[flow.identifier] = meter;
+                    verdict = [NEFilterNewFlowVerdict filterDataVerdictWithFilterInbound:YES
+                        peekInboundBytes:meterLimit filterOutbound:YES peekOutboundBytes:meterLimit];
+                }
+            }
+        }
         verdict.shouldReport = YES;
-        verdict.statisticsReportFrequency = NEFilterReportFrequencyLow;
+        verdict.statisticsReportFrequency = NEFilterReportFrequencyMedium;
     }
 #endif
     return verdict;
 }
 
 - (NEFilterNewFlowVerdict *)handleNewFlow:(NEFilterFlow *)flow {
+#if PG_STORE
+    if (flow.identifier) [self.closedMeters removeObjectForKey:flow.identifier];
+#endif
     if (![flow isKindOfClass:NEFilterSocketFlow.class]) return [NEFilterNewFlowVerdict allowVerdict];
     NSDictionary *policy = self.filterConfiguration.vendorConfiguration;
     BOOL legacyBT = [policy[@"blockThunderBT"] isEqual:@YES];
@@ -368,8 +656,9 @@ static NEFilterSettings *settingsForSockets(void) {
     verdict.shouldReport = YES;
 #if PG_STORE
     if ([policy[@"observeLocalFlows"] isEqual:@YES]) {
+        [self observeFlow:flow];
         verdict.shouldReport = YES;
-        verdict.statisticsReportFrequency = NEFilterReportFrequencyLow;
+        verdict.statisticsReportFrequency = NEFilterReportFrequencyMedium;
     }
 #endif
     return verdict;
@@ -381,24 +670,27 @@ static NEFilterSettings *settingsForSockets(void) {
     if ([self.filterConfiguration.vendorConfiguration[@"observeLocalFlows"] isEqual:@YES] &&
         (report.event == NEFilterReportEventFlowClosed || report.event == NEFilterReportEventStatistics) &&
         [flow isKindOfClass:NEFilterSocketFlow.class] && flow.identifier) {
-        uid_t user = flowUser(flow);
-        if (user >= 501 && user != (uid_t)-1) {
-            NSString *host, *port;
-            endpointFor((NEFilterSocketFlow *)flow, &host, &port);
-            NSString *address = normalizedAddress(host);
-            if (address.length && port.length) {
-                NSString *p = [self thunderPath:flow.sourceProcessAuditToken] ?: [self thunderPath:flow.sourceAppAuditToken];
-                NSString *app = p ? thunderID : ([self applicationID:flow.sourceAppAuditToken] ?: [self applicationID:flow.sourceProcessAuditToken]);
-                NSString *name = p.lastPathComponent ?: [self processName:flow.sourceProcessAuditToken] ?: app ?: @"未知进程";
-                [[PGStoreFeedServer shared] recordFlow:flow.identifier forUser:user fields:@{
-                    @"id": flow.identifier.UUIDString, @"pid": @(processID(flow)), @"app": app ?: @"", @"name": name,
-                    @"host": address, @"port": port, @"proto": [(NEFilterSocketFlow *)flow socketProtocol] == IPPROTO_TCP ? @"TCP" : @"UDP",
-                    @"received": @(report.bytesInboundCount), @"sent": @(report.bytesOutboundCount)}];
-            }
+        PGStoreMeter *meter = [self meterFor:flow.identifier];
+        @synchronized (meter) {
+            [self publishFlow:(NEFilterSocketFlow *)flow report:report meter:meter];
         }
     }
 #endif
     if (report.event == NEFilterReportEventFlowClosed && report.flow.identifier) {
+#if PG_STORE
+        PGStoreMeter *closing = [self meterFor:report.flow.identifier];
+        if (closing) @synchronized (closing) {
+            @synchronized (self.meters) {
+                closing.owner = nil;
+                closing.ended = 3;
+                closing.finished = YES;
+                [self.closedMeters setObject:closing forKey:report.flow.identifier];
+                [self.meters removeObjectForKey:report.flow.identifier];
+                [self.finishedMeters removeObjectForKey:report.flow.identifier];
+            }
+        }
+        [self.observedOwners removeObjectForKey:report.flow.identifier];
+#endif
         @synchronized (self.sessions) {
             [self.sessions removeObjectForKey:report.flow.identifier];
             [self.awaitingData removeObjectForKey:report.flow.identifier];
@@ -675,21 +967,33 @@ static NEFilterSettings *settingsForSockets(void) {
     return [NEFilterDataVerdict allowVerdict];
 }
 - (NEFilterDataVerdict *)handleInboundDataFromFlow:(NEFilterFlow *)flow readBytesStartOffset:(NSUInteger)offset readBytes:(NSData *)data {
+#if PG_STORE
+    NEFilterDataVerdict *measured = [self meterFlow:flow inbound:YES offset:offset length:data.length eof:NO];
+    if (measured) return measured;
+#endif
     return [self reportData:[self inspect:flow inbound:YES offset:offset data:data]];
 }
 - (NEFilterDataVerdict *)handleOutboundDataFromFlow:(NEFilterFlow *)flow readBytesStartOffset:(NSUInteger)offset readBytes:(NSData *)data {
+#if PG_STORE
+    NEFilterDataVerdict *measured = [self meterFlow:flow inbound:NO offset:offset length:data.length eof:NO];
+    if (measured) return measured;
+#endif
     return [self reportData:[self inspect:flow inbound:NO offset:offset data:data]];
 }
 - (NEFilterDataVerdict *)reportData:(NEFilterDataVerdict *)verdict {
 #if PG_STORE
     if ([self.filterConfiguration.vendorConfiguration[@"observeLocalFlows"] isEqual:@YES]) {
         verdict.shouldReport = YES;
-        verdict.statisticsReportFrequency = NEFilterReportFrequencyLow;
+        verdict.statisticsReportFrequency = NEFilterReportFrequencyMedium;
     }
 #endif
     return verdict;
 }
 - (NEFilterDataVerdict *)complete:(NEFilterFlow *)flow inbound:(BOOL)inbound {
+#if PG_STORE
+    NEFilterDataVerdict *measured = [self meterFlow:flow inbound:inbound offset:0 length:0 eof:YES];
+    if (measured) return measured;
+#endif
     PGSession *session;
     @synchronized (self.sessions) {
         if ([self.allowedFlows objectForKey:flow.identifier]) return [NEFilterDataVerdict allowVerdict];

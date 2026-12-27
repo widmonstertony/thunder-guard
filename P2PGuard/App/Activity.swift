@@ -1,5 +1,8 @@
 import AppKit
 import SwiftUI
+#if PG_STORE
+import OSLog
+#endif
 
 struct AppConnection: Identifiable, Hashable {
     var id: String { protocolName + " " + path }
@@ -8,6 +11,30 @@ struct AppConnection: Identifiable, Hashable {
     let endpoint: String
     let received: Int64
     let sent: Int64
+#if PG_STORE
+    var closed = false
+    var counterRegressed = false
+    var supplemented = false
+    var trace: [[Int64]] = []
+    var peerCounts: [Int64] = []
+
+    var countDiagnostic: String? {
+        var events = trace.suffix(3).compactMap { event -> String? in
+            guard event.count == 11 else { return nil }
+            let kind = event[2] == 0 ? "统计" : event[2] == 1 ? "关闭" : "回调"
+            func pair(_ i: Int) -> String {
+                event[i] < 0 ? "—" : "\(event[i]) / \(event[i + 1])"
+            }
+            return "#\(event[0]) · \(event[1]) \(kind)\n系统 \(pair(3))　回调 \(pair(5))\n合并 \(pair(7)) → \(pair(9))"
+        }
+        if peerCounts.count == 2 {
+            events.append("本机对端交叉核对　\(peerCounts[0]) / \(peerCounts[1])\n最终计数　\(received) / \(sent)")
+        }
+        guard !events.isEmpty else { return nil }
+        return "下载 / 上传（字节）　— 表示无此来源\n\n" + events.joined(separator: "\n\n")
+    }
+    var zeroClose: Bool { closed && received == 0 && sent == 0 }
+#endif
 }
 
 struct NetworkProcess: Identifiable {
@@ -15,6 +42,9 @@ struct NetworkProcess: Identifiable {
     let name: String
     var connections: [AppConnection] = []
     var appID: String?
+#if PG_STORE
+    var isDelegated: Bool?
+#endif
     var groupID: String { appID.map { "app:" + $0 } ?? "process:" + name }
 }
 
@@ -82,13 +112,73 @@ struct BlockEvent: Identifiable, Decodable {
     @Published private(set) var blockFeedAvailable = false
 #if PG_STORE
     @Published private(set) var legacyDashboardRunning = false
+    private static let logger = Logger(subsystem: "org.thunderguard.firewall.store", category: "feed")
+    private var feedError: StoreFeedError?
+    private(set) var lastSnapshot: Date?
+    private let identity = StoreAppIdentityResolver()
+    private var owners: [String: MonitoredApp] = [:]
+    private var samplerState = StoreTrafficSampler()
+    @Published private(set) var storeTraffic = StoreTrafficSample()
+
+    func storeCatalog(including ids: Set<String>) -> [String: MonitoredApp] {
+        var result = owners
+        for id in ids where result["app:" + id] == nil {
+            result["app:" + id] = identity.owner(id)
+        }
+        return result
+    }
+
+    func rememberStoreName(_ name: String?, for id: String) {
+        identity.remember(name, for: id)
+        refreshStoreOwners()
+    }
+
+    private func refreshStoreOwners() {
+        owners = identity.catalog(running: runningApps, processes: processes,
+                                  events: events.filter { !$0.process.hasPrefix("GuardPeer-") })
+        topTraffic = storeTraffic.ranking(in: owners)
+    }
+
+    func applyStoreFeed(_ result: Result<StoreFeed, StoreFeedError>, now: Date = Date()) {
+        switch result {
+        case .success(let feed):
+            processes = feed.processes
+            storeTraffic = samplerState.sample(feed)
+            events = feed.blocks
+            lastSnapshot = now
+            feedError = nil
+            status = nil
+            blockFeedAvailable = true
+        case .failure(let error):
+            if feedError != error {
+                let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? "?"
+                Self.logger.error("Store feed build=\(build, privacy: .public) error=\(error.diagnostic, privacy: .public)")
+            }
+            feedError = error
+            blockFeedAvailable = false
+            status = error.message
+            processes = []
+            samplerState = StoreTrafficSampler()
+            storeTraffic = StoreTrafficSample()
+            events.removeAll { $0.timestamp < now.timeIntervalSince1970 - 600 }
+        }
+        refreshStoreOwners()
+    }
+
+    func feedNotice(configured: Bool) -> String {
+        let reason = configured ? (status ?? "正在连接过滤扩展。") : "商店版过滤器未启用。"
+        guard let lastSnapshot, !events.isEmpty else { return reason + "当前拦截次数未知。" }
+        return reason + "仅显示缓存记录，最后更新于" + lastSnapshot.formatted(date: .omitted, time: .standard) + "。"
+    }
 #endif
     private var sampling = false
     private var reader: Task<Void, Never>?
     private var sampler: Task<Void, Never>?
+#if !PG_STORE
     private var lastSample: TimeInterval?
     private var lastCounts: [String: Traffic] = [:]
 
+#endif
     func sample() async {
         guard !sampling else { return }
         sampling = true
@@ -101,17 +191,7 @@ struct BlockEvent: Identifiable, Decodable {
 #if PG_STORE
         let legacyRunning = observed.contains { $0.bundleIdentifier == "org.thunderguard.firewall.app" }
         if legacyDashboardRunning != legacyRunning { legacyDashboardRunning = legacyRunning }
-        guard let update = await StoreFeed.read() else {
-            blockFeedAvailable = false
-            status = "尚未收到商店版扩展的连接数据。"; topTraffic = []; lastCounts = [:]; processes = []; events = []
-            return
-        }
-        let updated = update.processes
-        updateTraffic(updated)
-        processes = updated
-        events = update.blocks
-        blockFeedAvailable = true
-        status = nil
+        applyStoreFeed(await StoreFeed.read())
 #else
         do {
             let snapshot = try await Task.detached(priority: .utility) { try Self.networkSnapshot() }.value
@@ -157,6 +237,7 @@ struct BlockEvent: Identifiable, Decodable {
 #endif
     }
 
+#if !PG_STORE
     private func updateTraffic(_ snapshot: [NetworkProcess]) {
         let now = ProcessInfo.processInfo.systemUptime
         let elapsed = lastSample.map { now - $0 } ?? 0
@@ -181,7 +262,6 @@ struct BlockEvent: Identifiable, Decodable {
         topTraffic = groups.values.sorted { $0.rate.total > $1.rate.total }.prefix(8).map { $0 }
     }
 
-#if !PG_STORE
     private nonisolated static func run(_ command: String, _ arguments: [String]) throws -> String {
         let process = Process()
         let output = Pipe()

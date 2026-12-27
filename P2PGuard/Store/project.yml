@@ -8,7 +8,7 @@ settings:
     ENABLE_HARDENED_RUNTIME: YES
     SWIFT_VERSION: '5.0'
     MARKETING_VERSION: '0.7.2'
-    CURRENT_PROJECT_VERSION: 29
+    CURRENT_PROJECT_VERSION: 37
     PG_APP_ID: org.thunderguard.firewall.store
     PG_FILTER_ID: org.thunderguard.firewall.store.filter
     PG_GROUP: $(DEVELOPMENT_TEAM).org.thunderguard.firewall.store
@@ -21,9 +21,11 @@ targets:
     sources:
       - path: ../App
       - path: StoreFeed.swift
+      - path: StoreAppIdentityResolver.swift
       - path: StoreFeedClient.m
       - path: StoreFeedClient.h
       - path: StoreFeedProtocol.h
+      - path: StoreFeedSigning.h
       - path: Generated/Assets.xcassets
       - path: PrivacyInfo.xcprivacy
       - path: ../../LICENSE.md
@@ -64,6 +66,7 @@ targets:
       - path: StoreFeed.m
       - path: StoreFeed.h
       - path: StoreFeedProtocol.h
+      - path: StoreFeedSigning.h
       - path: PrivacyInfo.xcprivacy
     dependencies:
       - sdk: Foundation.framework
