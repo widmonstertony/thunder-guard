@@ -1,5 +1,7 @@
 # TonTon P2PGuard
 
+**[iPhone & iPad · 0.6.0 community preview](iPad/README.md)** · [Tony Repo downloads and compatibility](https://widmonstertony.github.io/tonyrepo/depictions/p2pguard.html)
+
 A native macOS network monitor with per-app BitTorrent file rules, a connection map, and a compact menu bar network monitor. TonTon P2PGuard 0.7.2 runs independently of LuLu and keeps upload, download and address denials in separate histories. See the [standalone build and test instructions](P2PGuard/README.md), the [Mac App Store build](P2PGuard/Store/README.md), or [report an issue](https://github.com/widmonstertony/thunder-guard/issues).
 
 ## Historical Thunder Guard builds

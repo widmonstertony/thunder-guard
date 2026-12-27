@@ -1,0 +1,75 @@
+name: GuardSystem
+options:
+  deploymentTarget:
+    iOS: '16.1'
+settings:
+  base:
+    CODE_SIGN_ENTITLEMENTS: Guard.entitlements
+    GENERATE_INFOPLIST_FILE: NO
+    TARGETED_DEVICE_FAMILY: "1,2"
+    MARKETING_VERSION: 0.6.0
+    CURRENT_PROJECT_VERSION: 18
+    CODE_SIGN_STYLE: Automatic
+    SUPPORTS_MACCATALYST: NO
+    SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
+    SUPPORTED_PLATFORMS: "iphoneos iphonesimulator"
+    CLANG_ENABLE_OBJC_ARC: YES
+    HEADER_SEARCH_PATHS: "$(SRCROOT)/../../P2PGuard/Filter"
+    GCC_TREAT_WARNINGS_AS_ERRORS: YES
+targets:
+  GuardSystem:
+    type: application
+    platform: iOS
+    sources:
+      - ../Main.m
+      - Catalog.m
+      - Dashboard.swift
+      - ConnectionMap.swift
+      - Library.swift
+      - ../Direct/Route.m
+      - ../Direct/Check.m
+      - ../Loopback.c
+      - ../../P2PGuard/Filter/PeerClassifier.c
+      - path: Generated
+        includes: ["*.png", "map-centers.json", "*.txt"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.thunderguard.ipad
+        INFOPLIST_FILE: App.plist
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: DashboardBridge.h
+        SWIFT_OBJC_INTERFACE_HEADER_NAME: GuardSystem-Swift.h
+        HEADER_SEARCH_PATHS: "$(inherited) $(SRCROOT)/Generated"
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) PG_SYSTEM=1"
+    dependencies:
+      - sdk: MapKit.framework
+      - sdk: NetworkExtension.framework
+      - target: GuardData
+        embed: true
+      - target: GuardControl
+        embed: true
+  GuardData:
+    type: app-extension
+    platform: iOS
+    sources: [Filter.m, ../Direct/Route.m, ../../P2PGuard/Filter/PeerClassifier.c]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.thunderguard.ipad.filter
+        INFOPLIST_FILE: Data.plist
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: NetworkExtension.framework
+  GuardControl:
+    type: app-extension
+    platform: iOS
+    sources:
+      - Reports.m
+      - path: Generated
+        includes: ["*.bin", "*.txt"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: org.thunderguard.ipad.reports
+        INFOPLIST_FILE: Control.plist
+        SKIP_INSTALL: YES
+    dependencies:
+      - sdk: NetworkExtension.framework
