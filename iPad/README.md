@@ -1,6 +1,6 @@
 # TonTon P2PGuard · iPhone 与 iPad
 
-**0.6.2（构建 24）· rootless · iOS / iPadOS 16.1 至 16.x**
+**0.6.2（构建 24）· rootless · iOS / iPadOS 16.1 至 16.x，另支持 iPadOS 17.7.11**
 
 [安装说明](https://widmonstertony.github.io/tonyrepo/depictions/p2pguard.html) · [Tony Repo](https://widmonstertony.github.io/tonyrepo/) · [报告问题](https://github.com/widmonstertony/thunder-guard/issues)
 
@@ -25,3 +25,11 @@
 ### 构建 24 实测
 
 iPhone X（16.7.16）与 M2 iPad Pro（16.1）都在 Sileo 临时源安装了同一个发布包，核对了服务和主程序校验值、地图、Chrome 自动匹配、新建 HTTPS 连接及取消选择。iPad 另验证了局域网 HTTP。两台设备都用构建 24 的专用测试包验证了前台关闭时 TCP 和 µTP 双向文件帧拦截、元数据放行和取消选择后的传输恢复。测试包额外识别合成样本进程。未在普通包上使用真实第三方下载器复测，也未验证设备重启后的行为。
+
+### A10X 兼容修订 24.1
+
+修复 A10X iPad 在 Sileo 中因旧版依赖要求系统低于 17.0 而无法安装的问题。安装包更新到 0.6.2-24.1，应用及后台服务保持构建 24，安装内容与 0.6.2-24 逐字节一致。兼容 rootless 16.1 至 16.x，并新增 17.7.11。其他 17.x 暂不支持。
+
+在 A10X iPad Pro（iPad7,2，17.7.11）通过 Sileo 临时源实测。测试包未选中和取消选择后各有六组样本通过。选中后结束护栏界面进程，普通 TCP 和 UDP 正常，明文 BT 文件帧经 TCP 和 µTP 双向传输均被拒绝，上传和下载各计两次。普通包已验证安装、后台状态、地图、Chrome 自动匹配和 HTTPS 网页访问。测试工具未随普通包发布。
+
+仅检查选中 App 主进程匹配后的新连接。独立样本不能证明所有下载器都能被识别。加密、私有协议、系统代建连接和子进程可能漏过。

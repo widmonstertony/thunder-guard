@@ -9,7 +9,7 @@ if not qa and sys.argv[1:]:raise ValueError('unknown arguments')
 appdir='var/jb/Applications/TonTonP2PGuard.app'
 job='var/jb/Library/LaunchDaemons/org.thunderguard.ipad.direct.plist'
 guard='var/jb/usr/libexec/tonton-direct'
-version='0.6.2~rc24-8' if qa else '0.6.2-24'
+version='0.6.2-24.1~qa1' if qa else '0.6.2-24.1'
 data={}
 def verify(exe):
     sp.run(['codesign','--verify','--strict',exe],check=True)
@@ -45,7 +45,7 @@ Architecture: iphoneos-arm64
 Maintainer: TonTon
 Rootless: true
 Section: Networking
-Depends: firmware (>= 16.1), firmware (<< 17.0), uikittools, launchctl
+Depends: firmware (>= 16.1), firmware (<< 17.0) | firmware (= 17.7.11), uikittools, launchctl
 Description: Local per-app BT firewall. Installs one app and a privileged background filter service. No proxy. Select apps after installation. Recognizes plaintext BT over TCP and uTP. Encrypted traffic may pass.{' Private QA only.' if qa else ''}
 """
 pre=f"""#!/bin/sh

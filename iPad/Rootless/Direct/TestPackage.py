@@ -26,7 +26,8 @@ def check(path):
     assert set(ctl)=={'control','preinst','postinst','prerm'}
     for name in ('preinst','postinst','prerm'):
         subprocess.run(['/bin/sh','-n'],input=ctl[name],check=True)
-    assert b'Version: 0.6.2-24\n' in ctl['control']
+    assert b'Version: 0.6.2-24.1\n' in ctl['control']
+    assert b'Depends: firmware (>= 16.1), firmware (<< 17.0) | firmware (= 17.7.11), uikittools, launchctl\n' in ctl['control']
     data=read('data')
     root='var/jb/Applications/TonTonP2PGuard.app/'
     app=plistlib.loads(data[root+'Info.plist'])
