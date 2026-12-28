@@ -1,3 +1,5 @@
 GuardSystem.xcodeproj/
 Generated/
 __pycache__/
+Direct.generated.yml
+GuardDirect.xcodeproj/

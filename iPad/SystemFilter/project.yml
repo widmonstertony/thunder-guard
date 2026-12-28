@@ -8,7 +8,7 @@ settings:
     GENERATE_INFOPLIST_FILE: NO
     TARGETED_DEVICE_FAMILY: "1,2"
     MARKETING_VERSION: 0.6.2
-    CURRENT_PROJECT_VERSION: 21
+    CURRENT_PROJECT_VERSION: 23
     CODE_SIGN_STYLE: Automatic
     SUPPORTS_MACCATALYST: NO
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -31,6 +31,7 @@ targets:
       - Geography/BlueMarble.jpg
       - Geography/BlueMarble-NOTICE.txt
       - Library.swift
+      - SelectionRequest.swift
       - ../Direct/Route.m
       - ../Direct/Check.m
       - ../Loopback.c

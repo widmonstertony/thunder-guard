@@ -7,7 +7,7 @@
     Inspect *inspector;
     PGAction terminal;
     BOOL done,datagram;
-    PGUTPStream udp[2];
+    PGUTPDirection udp[2];
 }
 - (instancetype)initWithSystemSource:(NSString *)source tcp:(BOOL)tcp rules:(NSDictionary *)rules {
     if(!(self=[super init]))return nil;

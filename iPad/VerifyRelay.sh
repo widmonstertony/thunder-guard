@@ -22,3 +22,5 @@ if [[ -f SystemFilter/Generated/ip4ranges.bin && -f SystemFilter/Generated/ip6ra
 fi
 xcrun swiftc -module-cache-path "$out/SwiftModuleCache" SystemFilter/ReportStatus.swift SystemFilter/TestReportStatus.swift -o "$out/TestReportStatus"
 "$out/TestReportStatus"
+xcrun swiftc -module-cache-path "$out/SwiftModuleCache" SystemFilter/SelectionRequest.swift SystemFilter/TestSelectionRequest.swift -o "$out/TestSelectionRequest"
+"$out/TestSelectionRequest"

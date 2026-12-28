@@ -144,20 +144,23 @@ private struct GuardOptions:View {
                             .font(.subheadline).foregroundColor(.orange).fixedSize(horizontal:false,vertical:true)
                         Button("重新检查系统状态"){model.load()}
                     }
+                    if model.power && !model.socketFilter {
+                        Text("配置未启用连接过滤。请检查设备管理设置。").foregroundColor(.orange)
+                    }
                     if let problem=model.problem {
-                        Text("当前无法过滤其他 App。请检查设备是否允许内容过滤，以及安装包是否有网络扩展和共享容器权限。").font(.subheadline)
+                        Text("当前无法过滤其他 App。请检查下方的服务状态。").font(.subheadline)
                         Text(problem).font(.footnote).foregroundColor(.orange)
                         Button("重新载入"){model.load()}
                     }
                 } footer:{Text("总开关打开后，只有你单独选中的 App 才会检查新连接。关闭护栏窗口不会停用过滤。")}
                 Section {
                     if let report=model.lastReport {
-                        LabeledContent("最近报告的扩展版本",value:report.build)
+                        LabeledContent("最近报告的过滤版本",value:report.build)
                         LabeledContent("最近报告",value:moment(report.seen))
                         if model.build != report.build {
                             Text("最后一条记录来自其他构建，尚不能确认当前版本已运行。").foregroundColor(.orange)
                         }
-                    }else{Text("未收到扩展报告。")}
+                    }else{Text("未收到过滤报告。")}
                     LabeledContent("本次打开后已检查的应用",value:"\(model.confirmedCount) / \(model.active.count)")
                 } header:{Text("过滤验证")} footer:{Text("请在选中的应用发起新连接。只有收到对应版本的检查记录后才显示已检查。")}
                 #if DEBUG
@@ -190,6 +193,30 @@ private func moment(_ date:Date?)->String {
     if !model.operational {return "过滤已暂停"}
     return item.confirmed ? "已检查新连接" : "已选择，等待检查"
 }
+private struct AppSwitch: View {
+    @ObservedObject var model: GuardModel
+    let item: Source
+    let title: String
+    @State private var confirm = false
+    var body: some View {
+        Toggle(isOn:Binding(get:{item.enabled},set:{ enabled in
+            if enabled && !model.power { confirm = true }
+            else { model.set(item.id,enabled) }
+        })) { Label(title,systemImage:"shield") }
+            .disabled(!model.canSelect)
+            .alert("为「\(item.displayName)」启用系统过滤？",isPresented:$confirm) {
+                Button("取消",role:.cancel){}
+                Button("继续"){model.enableAndSelect(item)}
+            } message: {
+                #if PG_ROOTLESS
+                Text("开启本机后台过滤，检查选中应用主进程的新连接。只拦可识别的明文 BT 文件传输。无需设置代理，已有选择也会生效。")
+                #else
+                Text("iOS 可能停用其他内容过滤器。已有的 \(model.active.count) 个选择也会生效。允许后护栏会自动检查新连接，无需设置代理。")
+                #endif
+            }
+    }
+}
+
 private struct Details:View {
     let id:String
     @ObservedObject var model:GuardModel
@@ -206,14 +233,18 @@ private struct Details:View {
                                 Text(state(item,model)).font(.subheadline).foregroundColor(.secondary)
                             }
                         }
-                        Toggle("拦截 BT 文件上传和下载",isOn:Binding(get:{item.enabled},set:{model.set(id,$0)})).disabled(!model.operational)
-                    } footer:{Text(model.operational ? "只检查开启后建立的新连接。若正在下载，请等下一次新连接再核对。" : "请先在护栏设置中打开系统网络过滤。")}
+                        AppSwitch(model:model,item:item,title:"拦截 BT 文件上传和下载")
+                    } footer:{Text(model.operational ? "只检查开启后建立的新连接。若正在下载，请等下一次新连接再核对。" : "打开开关后，请等待服务确认。")}
                     Section {
                         ConnectionMap(sources:[item],title:item.displayName).frame(height:420).listRowInsets(EdgeInsets())
                     }
                     Section("累计记录") {
                         LabeledContent("联网次数",value:"\(item.connections)")
                         LabeledContent("交给护栏检查",value:"\(item.checks)")
+                        #if PG_ROOTLESS
+                        LabeledContent("BT 上传拦截",value:"\(item.up)")
+                        LabeledContent("BT 下载拦截",value:"\(item.down)")
+                        #endif
                         LabeledContent("拒绝连接",value:"\(item.drops)")
                         LabeledContent("最近联网",value:moment(item.seen))
                         LabeledContent("最近检查",value:moment(item.checked))
@@ -221,8 +252,9 @@ private struct Details:View {
                     }
                     Section {
                         Text(item.bundle.isEmpty ? item.keys[0] : item.bundle).foregroundColor(.secondary).textSelection(.enabled)
-                    }header:{Text("来源标识")}footer:{Text("次数按连接统计，不代表文件数。系统报告无法可靠区分上传和下载。")}
+                    }header:{Text("来源标识")}footer:{Text("次数按连接统计，不代表文件数。")}
                 }
+                if let warning=model.saveFailure {Text(warning).foregroundColor(.orange)}
             }.navigationTitle("应用详情").navigationBarTitleDisplayMode(.inline)
             .toolbar {ToolbarItem(placement:.confirmationAction){Button("完成"){dismiss()}}}
         }
@@ -312,8 +344,8 @@ private struct Dashboard:View {
                                 }.frame(minHeight:58).contentShape(Rectangle())
                             }.buttonStyle(.plain)
                             if page != .log {
-                                Toggle(isOn:Binding(get:{item.enabled},set:{model.set(item.id,$0)})){Text(item.displayName+" 拦截 BT 文件")}.labelsHidden().tint(.teal)
-                                    .disabled(!model.operational).fixedSize()
+                                AppSwitch(model:model,item:item,title:item.displayName+" 拦截 BT 文件")
+                                    .labelsHidden().tint(.teal).fixedSize()
                             }else{
                                 Button {if showList {listDetail=FocusApp(id:item.id)}else{detail=FocusApp(id:item.id)}} label:{Image(systemName:"info.circle").frame(width:44,height:44)}
                             }
@@ -360,15 +392,22 @@ private struct Dashboard:View {
     private var searchBox:some View {
         HStack(spacing:8){
             Image(systemName:"magnifyingglass").foregroundColor(.secondary)
+            #if PG_ROOTLESS
+            TextField(page == .all ? "搜索名称、拼音或标识" : "搜索"+page.rawValue,text:$search)
+                .keyboardType(.asciiCapable)
+                .textInputAutocapitalization(.never).autocorrectionDisabled()
+            #else
             TextField(page == .all ? "搜索 App 或进程" : "搜索"+page.rawValue,text:$search)
                 .textInputAutocapitalization(.never).autocorrectionDisabled()
+            #endif
             if !search.isEmpty {Button {search=""} label:{Image(systemName:"xmark.circle.fill").foregroundColor(.secondary)}.accessibilityLabel("清空搜索")}
         }.padding(.horizontal,12).frame(minHeight:42).background(Color.secondary.opacity(0.10),in:RoundedRectangle(cornerRadius:12))
     }
     private var hint:String {
         if model.busy {return "正在读取系统过滤状态…"}
         if !model.loaded {return "当前无法过滤，请在设置中检查系统权限。"}
-        if !model.power {return "点右上角开启系统过滤，再选择要拦截的 App。"}
+        if !model.power {return model.saveFailure ?? "打开 App 旁的开关，首次使用时确认启用过滤。"}
+        if !model.socketFilter {return "当前配置没有启用连接过滤。请检查系统配置。"}
         switch page {
         case .all: return "打开 App 右侧的开关，拦截 BT 上传和下载。"
         case .active: return "只检查新连接。点应用名称查看最近检查时间。"
@@ -402,9 +441,7 @@ private struct Dashboard:View {
                     ConnectionMap(sources:items,title:selectedApp?.displayName ?? page.rawValue,setup:model.operational || model.busy ? nil : {options=true})
                     if !wide && geo.size.height>530 && !size.isAccessibilitySize {
                         if let app=selectedApp {
-                            Toggle(isOn:Binding(get:{app.enabled},set:{model.set(app.id,$0)})){
-                                Label("拦截 BT 上传和下载",systemImage:"shield")
-                            }.disabled(!model.operational).padding(.horizontal,10).frame(minHeight:52)
+                            AppSwitch(model:model,item:app,title:"拦截 BT 上传和下载").padding(.horizontal,10).frame(minHeight:52)
                         } else { SpeedChart(compact:true) }
                     }
                     HStack(spacing:12){

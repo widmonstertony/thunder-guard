@@ -11,13 +11,25 @@ struct Source: Identifiable {
     let connections: Int
     let checks: Int
     let drops: Int
+    let up: Int
+    let down: Int
     let seen: Date?
     let checked: Date?
     let dropped: Date?
     let since: Date
     let places:[Destination]
     let confirmed: Bool
-    var searchable: String { ([name, bundle] + keys).joined(separator: " ") }
+    var searchable: String {
+        let plain = ([name, bundle] + keys).joined(separator: " ")
+        #if PG_ROOTLESS
+        guard name.unicodeScalars.contains(where: { $0.value > 127 }),
+              let latin=name.applyingTransform(.toLatin,reverse:false) else {return plain}
+        let words=latin.folding(options:.diacriticInsensitive,locale:Locale(identifier:"zh_CN")).split(separator:" ")
+        return plain+" "+words.joined()+" "+String(words.compactMap(\.first))
+        #else
+        return plain
+        #endif
+    }
     var displayName: String {
         if let first = name.range(of: "-55554944") {return String(name[..<first.lowerBound])}
         return name
@@ -39,24 +51,76 @@ struct Source: Identifiable {
     private var failedPower: Bool?
     private var expectedPower: Bool?
     private var requestedAt: Date?
+    private var pendingApp: SelectionRequest?
+    @Published private(set) var socketFilter = false
+    var canSelect: Bool {loaded && !busy && (!power || socketFilter)}
     private var needsReload = false
     @Published var message: String?
     private var catalog: [[String:String]] = []
     private var snapshot: Data?
     private var savedRules: Data?
+    #if PG_ROOTLESS
+    private let group:URL?=URL(fileURLWithPath:"/var/jb/var/lib/tonton-p2pguard")
+    #else
     private let group = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier:"group.org.thunderguard.ipad.system")
     private let manager = NEFilterManager.shared()
+    #endif
     private var enabledSince: Date { UserDefaults.standard.object(forKey:"filter.since") as? Date ?? .distantPast }
+    #if PG_ROOTLESS
+    private var rulesURL:URL? { group?.appendingPathComponent("request/Rules.plist") }
+    private func syncState(_ rules:[String:Bool]){
+        guard let group, let state=NSDictionary(contentsOf:group.appendingPathComponent("State.plist")),
+              let date=state["date"] as? Date,abs(date.timeIntervalSinceNow)<7,
+              state["version"] as? String == build,let ack=state["rules"] as? [String:Bool] else {
+            loaded=false;socketFilter=false;busy=false;problem="未收到当前后台服务的确认";return
+        }
+        let issue=state["problem"] as? String ?? ""
+        loaded=issue.isEmpty;problem=loaded ? nil:issue
+        busy=loaded && rules != ack
+        socketFilter=loaded && !busy
+        power=loaded && ack["_enabled"]==true
+    }
+    #else
     private var rulesURL: URL? { group?.appendingPathComponent("Rules.plist") }
+    #endif
     private var eventsURL: URL? { group?.appendingPathComponent("Events.plist") }
     var active: [Source] { entries.filter { $0.enabled } }
-    var operational: Bool { power && loaded && !busy }
+    var operational: Bool { power && socketFilter && loaded && !busy }
     var state: String {
         if busy {return "正在确认"}
         if !loaded {return "过滤不可用"}
         if !power {return saveFailure == nil ? "过滤已关闭":"未能启用"}
+        if !socketFilter {return "未启用连接过滤"}
         return active.isEmpty ? "未选择 App" : "已选 \(active.count) 个"
     }
+    #if PG_ROOTLESS
+    func load(){
+        catalog=PGApplicationCatalog().filter{$0["kind"]=="User" && !($0["bundle"] ?? "").hasPrefix("com.apple.")}
+        #if PG_DIRECT_QA
+        catalog.insert(["name":"护栏测试客户端","bundle":"org.thunderguard.qa.direct","kind":"User"],at:0)
+        #endif
+        refresh(force:true)
+    }
+    func enableAndSelect(_ app:Source){save(app.id,true,true)}
+    func powerChange(_ desired:Bool){save(nil,false,desired)}
+    func set(_ id:String,_ desired:Bool){save(id,desired,power)}
+    private func save(_ id:String?,_ desired:Bool,_ enabled:Bool){
+        guard loaded && !busy,let url=rulesURL else {return}
+        do{
+            var cfg=try rules(url)
+            if let id {
+                guard catalog.contains(where:{$0["bundle"]==id}) else {return}
+                cfg[id]=desired ? true:nil
+                if desired { UserDefaults.standard.set(Date(),forKey:"selected."+id) }
+            }
+            guard cfg.keys.filter({$0 != "_enabled"}).count<=64 else {message="最多选择 64 个应用";return}
+            cfg["_enabled"]=enabled
+            if enabled && !power {UserDefaults.standard.set(Date(),forKey:"filter.since")}
+            try PropertyListEncoder().encode(cfg).write(to:url,options:.atomic)
+        }catch{message="无法保存规则 "+error.localizedDescription}
+        refresh(force:true)
+    }
+    #else
     func load() {
         if busy {needsReload=true;return}
         needsReload=false
@@ -68,6 +132,10 @@ struct Source: Identifiable {
                 self.loaded = error == nil && self.group != nil
                 self.power = self.loaded && self.manager.isEnabled
                 self.problem = error?.localizedDescription ?? (self.group == nil ? "无法打开共享规则目录" : nil)
+                self.socketFilter = self.loaded && self.manager.providerConfiguration?.filterSockets == true
+                let app = self.pendingApp
+                let saved = self.expectedPower == true
+                self.pendingApp = nil
                 if let desired=self.expectedPower, self.loaded {
                     if desired != self.power {
                         self.saveFailure = desired ? "系统未启用过滤。请检查内容过滤权限，当前没有拦截。":"系统仍启用过滤，请在系统设置中核实。"
@@ -85,11 +153,25 @@ struct Source: Identifiable {
                     self.saveFailure=nil
                 }
                 self.refresh(force:true)
+                if let app {
+                    let keys = self.entries.first { $0.id == app.id }?.keys
+                    switch app.resolve(enabled:self.operational,sockets:self.socketFilter,saved:saved,current:keys) {
+                    case .apply: self.set(app.id,true)
+                    case .unavailable:
+                        self.message = self.saveFailure ?? self.problem ?? "系统没有确认连接过滤，未添加本次规则。"
+                    case .changed: self.message = "应用标识已变化。请重新选择要过滤的应用。"
+                    }
+                }
                 if self.needsReload {self.load()}
             }
         }
         catalog = PGApplicationCatalog()
         refresh(force:true)
+    }
+    func enableAndSelect(_ app:Source) {
+        guard canSelect, !power, !app.enabled, pendingApp == nil else {return}
+        pendingApp = SelectionRequest(id:app.id,keys:Set(app.keys))
+        powerChange(true)
     }
     func powerChange(_ desired:Bool) {
         guard loaded && !busy && desired != power else {return}
@@ -132,12 +214,14 @@ struct Source: Identifiable {
             }
         }
     }
+    #endif
     private func rules(_ url:URL) throws -> [String:Bool] {
         guard FileManager.default.fileExists(atPath:url.path) else {return [:]}
         return try PropertyListDecoder().decode([String:Bool].self,from:Data(contentsOf:url))
     }
+    #if !PG_ROOTLESS
     func set(_ id:String,_ desired:Bool) {
-        guard operational,let url = rulesURL,let item = entries.first(where:{$0.id == id}) else {return}
+        guard loaded && !busy && (!desired || operational),let url = rulesURL,let item = entries.first(where:{$0.id == id}) else {return}
         do {
             var changed = try rules(url)
             let requested = Date()
@@ -152,16 +236,21 @@ struct Source: Identifiable {
         } catch {message = "规则保存失败，请重试。\(error.localizedDescription)"}
         refresh(force:true)
     }
+    #endif
     func refresh(force:Bool = false) {
         guard let rulesURL, let eventsURL else {return}
         let data = try? Data(contentsOf:eventsURL)
         let policy = try? Data(contentsOf:rulesURL)
-        if !force && data == snapshot && policy == savedRules {return}
-        guard let selection = try? rules(rulesURL) else {
+        guard var selection = try? rules(rulesURL) else {
             problem = "暂时无法读取 App 规则，请重新载入。"
             loaded = false
             return
         }
+        #if PG_ROOTLESS
+        syncState(selection)
+        selection.removeValue(forKey:"_enabled")
+        #endif
+        if !force && data == snapshot && policy == savedRules {return}
         typealias Event = [String:Any]
         var events = [String:Event]()
         if let data {
@@ -181,7 +270,7 @@ struct Source: Identifiable {
             func last(_ key:String)->Date? {info.compactMap{$0[key] as? Date}.max()}
             let start = keys.compactMap{defaults.object(forKey:"selected."+$0) as? Date}.max() ?? .distantPast
             list.append(Source(id:bundle.isEmpty ? "source:"+keys[0] : bundle,name:name,bundle:bundle,keys:keys,service:service,
-              enabled:keys.contains{selection[$0] == true},connections:total("connections"),checks:total("checked"),drops:total("drops"),
+              enabled:keys.contains{selection[$0] == true},connections:total("connections"),checks:total("checked"),drops:total("drops"),up:total("up"),down:total("down"),
               seen:last("seen"),checked:last("lastCheck"),dropped:last("lastDrop"),since:max(start,since),places:Destination.merge(info.map(Destination.decode)),
               confirmed:ReportStatus.confirms(info,build:build,since:max(opened,start,since))))
             unmatched.subtract(keys)
