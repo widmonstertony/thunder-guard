@@ -1,0 +1,6 @@
+Blue Marble (2002), Terra / MODIS, NASA Goddard Space Flight Center.
+Image by Reto Stöckli, enhancements by Robert Simmon, combined by Meow.
+Public-domain NASA imagery, Wikimedia Commons 3840 x 1920 derivative.
+https://commons.wikimedia.org/wiki/File:Blue_Marble_2002.jpg
+https://thumb.wikimedia.org/wikipedia/commons/thumb/5/51/Blue_Marble_2002.jpg/3840px-Blue_Marble_2002.jpg
+The iOS app projects this static background in memory for display.

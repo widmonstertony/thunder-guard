@@ -70,6 +70,7 @@ static NSString *PGDestination(NEFilterFlow *flow){
         PGRegionEvent(self->activity.apps[source],region,event==PGRejected,time);
         NSString *build=[NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleVersion"];
         if(build)self->activity.apps[source][@"reportBuild"]=build;
+        if(build && event==PGInspected)self->activity.apps[source][@"checkBuild"]=build;
         self->dirty=YES;
         if(event==PGRejected)[self flush];
         if(self->dirty && !self->scheduled){

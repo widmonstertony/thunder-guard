@@ -39,7 +39,7 @@ struct Destination:Identifiable {
 }
 
 
-private enum World {
+enum World {
     struct Place:Decodable {
         let latitude,longitude:Double
         var point:CLLocationCoordinate2D {.init(latitude:latitude,longitude:longitude)}
@@ -47,7 +47,25 @@ private enum World {
     static let centers:[String:Place] = {
         guard let url=Bundle.main.url(forResource:"map-centers",withExtension:"json"),
               let data=try? Data(contentsOf:url) else {return [:]}
-        return (try? JSONDecoder().decode([String:Place].self,from:data)) ?? [:]
+        var points=(try? JSONDecoder().decode([String:Place].self,from:data)) ?? [:]
+        // Representative positions for small regions absent from the coarse layer.
+        points["HK"]=Place(latitude:22.32,longitude:114.17)
+        points["MO"]=Place(latitude:22.20,longitude:113.55)
+        points["SG"]=Place(latitude:1.35,longitude:103.82)
+        return points
+    }()
+    static let land:MKMultiPolygon? = {
+        guard let url=Bundle.main.url(forResource:"ne_110m_admin_0_countries",withExtension:"geojson"),
+              let data=try? Data(contentsOf:url),
+              let features=try? MKGeoJSONDecoder().decode(data) else{return nil}
+        var polygons=[MKPolygon]()
+        for case let feature as MKGeoJSONFeature in features {
+            for part in feature.geometry {
+                if let poly=part as? MKPolygon {polygons.append(poly)}
+                if let multi=part as? MKMultiPolygon {polygons.append(contentsOf:multi.polygons)}
+            }
+        }
+        return polygons.isEmpty ? nil : MKMultiPolygon(polygons)
     }()
     static let hub=CLLocationCoordinate2D(latitude:22,longitude:-32)
     static let cyan=UIColor(red:0.54,green:0.84,blue:0.95,alpha:1)
@@ -102,6 +120,10 @@ private struct Atlas:UIViewRepresentable {
         map.showsCompass=false
         map.showsScale=false
         map.delegate=context.coordinator
+        DispatchQueue.main.asyncAfter(deadline:.now()+6){ [weak map, weak d=context.coordinator] in
+            guard let map,let d,!d.hasTiles else{return}
+            d.offline(map)
+        }
         map.fit={ [weak map,weak d=context.coordinator] in
             if let map {d?.frameRoutes(map)}
         }
@@ -116,7 +138,7 @@ private struct Atlas:UIViewRepresentable {
         if d.scope == nil || d.keys != signature {
             d.keys=signature
             map.removeAnnotations(map.annotations)
-            map.removeOverlays(map.overlays)
+            map.removeOverlays(map.overlays.filter{$0 is MKPolyline})
             let hub=Pin()
             hub.coordinate=World.hub
             hub.title="本机 · 示意起点"
@@ -145,6 +167,24 @@ private struct Atlas:UIViewRepresentable {
         }
     }
     final class Delegate:NSObject,MKMapViewDelegate {
+        var hasTiles=false
+        var fallback:MKMultiPolygon?
+        func offline(_ map:MKMapView){
+            guard fallback == nil, let outline=World.land else{return}
+            fallback=outline
+            map.addOverlay(outline,level:.aboveRoads)
+        }
+        func mapViewDidFailLoadingMap(_ mapView:MKMapView,withError error:Error){
+            if !hasTiles {offline(mapView)}
+        }
+        func mapViewDidFinishRenderingMap(_ mapView:MKMapView,fullyRendered:Bool){
+            guard fullyRendered else{return}
+            hasTiles=true
+            if let overlay=fallback {
+                fallback=nil
+                mapView.removeOverlay(overlay)
+            }
+        }
         var scope:String?
         var keys=[String]()
         var action=0
@@ -152,7 +192,7 @@ private struct Atlas:UIViewRepresentable {
         func frameRoutes(_ map:MKMapView,animated:Bool=false){
             guard map.bounds.width>90,map.bounds.height>100 else {return}
             var rect=MKMapRect.null
-            for line in map.overlays {rect=rect.union(line.boundingMapRect)}
+            for case let line as MKPolyline in map.overlays {rect=rect.union(line.boundingMapRect)}
             let world=MKMapSize.world.width
             if rect.isNull {
                 rect=MKMapRect(x:world*0.10,y:world*0.205,width:world*0.80,height:world*0.47)
@@ -166,6 +206,13 @@ private struct Atlas:UIViewRepresentable {
             map.setVisibleMapRect(rect,edgePadding:UIEdgeInsets(top:edge,left:side,bottom:edge,right:side),animated:animated)
         }
         func mapView(_ map:MKMapView,rendererFor overlay:MKOverlay)->MKOverlayRenderer {
+            if let polygons=overlay as? MKMultiPolygon {
+                let renderer=MKMultiPolygonRenderer(multiPolygon:polygons)
+                renderer.fillColor=UIColor(red:0.13,green:0.38,blue:0.43,alpha:1)
+                renderer.strokeColor=UIColor(red:0.49,green:0.72,blue:0.74,alpha:0.66)
+                renderer.lineWidth=0.65
+                return renderer
+            }
             guard let line=overlay as? MKPolyline else{return MKOverlayRenderer(overlay:overlay)}
             let r=MKPolylineRenderer(polyline:line)
             let refused=line.title=="blocked"
@@ -212,6 +259,7 @@ struct ConnectionMap:View {
     let sources:[Source]
     let title:String
     var setup:(()->Void)? = nil
+    @State private var online=false
     @State private var focused:String?
     @State private var expand=false
     @State private var action=0
@@ -228,7 +276,11 @@ struct ConnectionMap:View {
         GeometryReader {geo in
             let narrow=geo.size.width<530
             ZStack {
-                Atlas(groups:all,scope:title,action:action,zoom:zoom){show($0)}
+                if !online {
+                    OfflineAtlas(groups:all,scope:title,action:action,zoom:zoom){show($0)}
+                } else {
+                    Atlas(groups:all,scope:title,action:action,zoom:zoom){show($0)}
+                }
                 VStack(spacing:10) {
                     HStack(alignment:.top){
                         HStack(spacing:12) {
@@ -237,6 +289,16 @@ struct ConnectionMap:View {
                         }.font(.subheadline.weight(.semibold)).padding(.horizontal,14).frame(height:42).glass()
                         Spacer()
                         VStack(spacing:10){
+                            if UIDevice.current.userInterfaceIdiom == .pad && geo.size.height>370 {
+                                Button {
+                                    online.toggle()
+                                    zoom=0
+                                    action+=1
+                                }label:{
+                                    Image(systemName:online ? "globe.asia.australia.fill":"map")
+                                        .font(.system(size:18,weight:.semibold)).frame(width:44,height:44)
+                                }.accessibilityLabel(online ? "切换到离线卫星图":"使用在线 Apple 地图").glass()
+                            }
                             camera(0,"globe.americas","显示全部路线").glass()
                             if geo.size.height>330 {
                                 VStack(spacing:0){
@@ -330,6 +392,9 @@ private struct RegionSheet:View {
                     }header:{Text("点地区查看来源")}
                 }
                 Section {
+                    Group {
+                        Link("离线底图 · NASA Blue Marble",destination:URL(string:"https://commons.wikimedia.org/wiki/File:Blue_Marble_2002.jpg")!)
+                    }
                     Link("IP Geolocation by DB-IP",destination:URL(string:"https://db-ip.com/")!)
                     Link("CC BY 4.0",destination:URL(string:"https://creativecommons.org/licenses/by/4.0/")!)
                 }footer:{Text("本机图标是示意起点，不读取定位。按 IP 离线估算国家或地区。DB-IP Country Lite · 2026 年 11 月。已转换为本地 IP 范围表。仅保留每个来源最近 48 个地区的统计，不保存完整地址。蓝线表示观察到的连接，红色虚线表示其中有拒绝记录。")}

@@ -20,3 +20,5 @@ if [[ -f SystemFilter/Generated/ip4ranges.bin && -f SystemFilter/Generated/ip6ra
     xcrun clang -Wall -Werror -fobjc-arc -framework Foundation SystemFilter/TestRegion.m -o "$out/TestRegion"
     "$out/TestRegion"
 fi
+xcrun swiftc -module-cache-path "$out/SwiftModuleCache" SystemFilter/ReportStatus.swift SystemFilter/TestReportStatus.swift -o "$out/TestReportStatus"
+"$out/TestReportStatus"

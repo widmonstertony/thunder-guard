@@ -7,8 +7,8 @@ settings:
     CODE_SIGN_ENTITLEMENTS: Guard.entitlements
     GENERATE_INFOPLIST_FILE: NO
     TARGETED_DEVICE_FAMILY: "1,2"
-    MARKETING_VERSION: 0.6.0
-    CURRENT_PROJECT_VERSION: 18
+    MARKETING_VERSION: 0.6.2
+    CURRENT_PROJECT_VERSION: 21
     CODE_SIGN_STYLE: Automatic
     SUPPORTS_MACCATALYST: NO
     SUPPORTS_MAC_DESIGNED_FOR_IPHONE_IPAD: NO
@@ -25,13 +25,18 @@ targets:
       - Catalog.m
       - Dashboard.swift
       - ConnectionMap.swift
+      - OfflineAtlas.swift
+      - ReportStatus.swift
+      - TestMaps.swift
+      - Geography/BlueMarble.jpg
+      - Geography/BlueMarble-NOTICE.txt
       - Library.swift
       - ../Direct/Route.m
       - ../Direct/Check.m
       - ../Loopback.c
       - ../../P2PGuard/Filter/PeerClassifier.c
       - path: Generated
-        includes: ["*.png", "map-centers.json", "*.txt"]
+        includes: ["*.png", "map-centers.json", "coast.json", "ne_110m_admin_0_countries.geojson", "*.txt"]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: org.thunderguard.ipad

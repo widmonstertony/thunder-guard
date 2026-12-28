@@ -16,7 +16,7 @@ struct Source: Identifiable {
     let dropped: Date?
     let since: Date
     let places:[Destination]
-    var confirmed: Bool { (checked ?? .distantPast) >= since }
+    let confirmed: Bool
     var searchable: String { ([name, bundle] + keys).joined(separator: " ") }
     var displayName: String {
         if let first = name.range(of: "-55554944") {return String(name[..<first.lowerBound])}
@@ -27,10 +27,19 @@ struct Source: Identifiable {
 
 @MainActor final class GuardModel: ObservableObject {
     @Published var entries: [Source] = []
+    @Published private(set) var lastReport:ReportStatus?
+    let build=Bundle.main.object(forInfoDictionaryKey:"CFBundleVersion") as? String ?? ""
+    private let opened=Date()
+    var confirmedCount:Int {operational ? active.filter(\.confirmed).count : 0}
     @Published var power = false
     @Published var loaded = false
     @Published var busy = false
     @Published var problem: String?
+    @Published private(set) var saveFailure: String?
+    private var failedPower: Bool?
+    private var expectedPower: Bool?
+    private var requestedAt: Date?
+    private var needsReload = false
     @Published var message: String?
     private var catalog: [[String:String]] = []
     private var snapshot: Data?
@@ -45,11 +54,12 @@ struct Source: Identifiable {
     var state: String {
         if busy {return "正在确认"}
         if !loaded {return "过滤不可用"}
-        if !power {return "过滤已关闭"}
-        return active.isEmpty ? "未选择 App" : "已开启 \(active.count) 个"
+        if !power {return saveFailure == nil ? "过滤已关闭":"未能启用"}
+        return active.isEmpty ? "未选择 App" : "已选 \(active.count) 个"
     }
     func load() {
-        if busy {return}
+        if busy {needsReload=true;return}
+        needsReload=false
         busy = true
         manager.loadFromPreferences { [weak self] error in
             DispatchQueue.main.async {
@@ -58,7 +68,24 @@ struct Source: Identifiable {
                 self.loaded = error == nil && self.group != nil
                 self.power = self.loaded && self.manager.isEnabled
                 self.problem = error?.localizedDescription ?? (self.group == nil ? "无法打开共享规则目录" : nil)
+                if let desired=self.expectedPower, self.loaded {
+                    if desired != self.power {
+                        self.saveFailure = desired ? "系统未启用过滤。请检查内容过滤权限，当前没有拦截。":"系统仍启用过滤，请在系统设置中核实。"
+                    } else {
+                        self.saveFailure=nil
+                        if desired, let stamp=self.requestedAt {
+                            UserDefaults.standard.set(stamp,forKey:"filter.since")
+                        }
+                    }
+                    self.expectedPower=nil
+                    self.requestedAt=nil
+                }
+                if self.loaded && self.failedPower == self.power {
+                    self.failedPower=nil
+                    self.saveFailure=nil
+                }
                 self.refresh(force:true)
+                if self.needsReload {self.load()}
             }
         }
         catalog = PGApplicationCatalog()
@@ -67,6 +94,10 @@ struct Source: Identifiable {
     func powerChange(_ desired:Bool) {
         guard loaded && !busy && desired != power else {return}
         busy = true
+        saveFailure=nil
+        failedPower=nil
+        expectedPower=nil
+        requestedAt=nil
         if desired && manager.providerConfiguration == nil {
             let cfg = NEFilterProviderConfiguration()
             cfg.filterSockets = true
@@ -81,8 +112,22 @@ struct Source: Identifiable {
             DispatchQueue.main.async {
                 guard let self else {return}
                 self.busy = false
-                if let error {self.message = "未能保存系统设置，\(error.localizedDescription)"}
-                else if desired {UserDefaults.standard.set(requested,forKey:"filter.since")}
+                if let error {
+                    self.manager.isEnabled=self.power
+                    self.failedPower=desired
+                    let failure=error as NSError
+                    let action=desired ? "无法开启过滤":"无法关闭过滤"
+                    let reason:String
+                    if failure.domain=="NEFilterErrorDomain" && failure.code==5 {
+                        reason="iOS 拒绝保存网络过滤配置。设备管理状态或签名权限可能不符合系统要求。"
+                    } else {
+                        reason=failure.localizedDescription
+                    }
+                    self.saveFailure="\(action)。\(reason)\n\(failure.domain) · \(failure.code)"
+                } else {
+                    self.expectedPower=desired
+                    self.requestedAt=requested
+                }
                 self.load()
             }
         }
@@ -123,6 +168,7 @@ struct Source: Identifiable {
             guard let decoded = (try? PropertyListSerialization.propertyList(from:data,format:nil)) as? [String:Event] else {return}
             events = decoded
         }
+        lastReport=ReportStatus.latest(in:events)
         snapshot = data
         savedRules = policy
         var unmatched = Set(events.keys).union(selection.keys)
@@ -136,7 +182,8 @@ struct Source: Identifiable {
             let start = keys.compactMap{defaults.object(forKey:"selected."+$0) as? Date}.max() ?? .distantPast
             list.append(Source(id:bundle.isEmpty ? "source:"+keys[0] : bundle,name:name,bundle:bundle,keys:keys,service:service,
               enabled:keys.contains{selection[$0] == true},connections:total("connections"),checks:total("checked"),drops:total("drops"),
-              seen:last("seen"),checked:last("lastCheck"),dropped:last("lastDrop"),since:max(start,since),places:Destination.merge(info.map(Destination.decode))))
+              seen:last("seen"),checked:last("lastCheck"),dropped:last("lastDrop"),since:max(start,since),places:Destination.merge(info.map(Destination.decode)),
+              confirmed:ReportStatus.confirms(info,build:build,since:max(opened,start,since))))
             unmatched.subtract(keys)
         }
         var used = Set<String>()

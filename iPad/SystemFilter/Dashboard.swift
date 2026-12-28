@@ -3,12 +3,15 @@ import UIKit
 
 @objc(PGRootFactory) final class RootFactory: NSObject {
     @objc @MainActor static func controller() -> UIViewController {
-        UIHostingController(rootView:Dashboard())
+        #if DEBUG && targetEnvironment(simulator)
+        if ProcessInfo.processInfo.arguments.contains("-TestMaps"){TestMaps.run()}
+        #endif
+        return UIHostingController(rootView:Dashboard())
     }
 }
 
 private enum Page:String,CaseIterable,Identifiable {
-    case all = "全部 App", active = "已开启", log = "拦截记录", tools = "系统与进程"
+    case all = "全部 App", active = "已选应用", log = "拦截记录", tools = "系统与进程"
     var id:String {rawValue}
     var symbol:String {
         switch self {
@@ -136,12 +139,32 @@ private struct GuardOptions:View {
                     Toggle(isOn:Binding(get:{model.power},set:{model.powerChange($0)})) {
                         Label("系统网络过滤",systemImage:"shield.lefthalf.filled")
                     }.disabled(model.busy || !model.loaded)
+                    if let failure=model.saveFailure {
+                        Label(failure,systemImage:"exclamationmark.triangle.fill")
+                            .font(.subheadline).foregroundColor(.orange).fixedSize(horizontal:false,vertical:true)
+                        Button("重新检查系统状态"){model.load()}
+                    }
                     if let problem=model.problem {
                         Text("当前无法过滤其他 App。请检查设备是否允许内容过滤，以及安装包是否有网络扩展和共享容器权限。").font(.subheadline)
                         Text(problem).font(.footnote).foregroundColor(.orange)
                         Button("重新载入"){model.load()}
                     }
                 } footer:{Text("总开关打开后，只有你单独选中的 App 才会检查新连接。关闭护栏窗口不会停用过滤。")}
+                Section {
+                    if let report=model.lastReport {
+                        LabeledContent("最近报告的扩展版本",value:report.build)
+                        LabeledContent("最近报告",value:moment(report.seen))
+                        if model.build != report.build {
+                            Text("最后一条记录来自其他构建，尚不能确认当前版本已运行。").foregroundColor(.orange)
+                        }
+                    }else{Text("未收到扩展报告。")}
+                    LabeledContent("本次打开后已检查的应用",value:"\(model.confirmedCount) / \(model.active.count)")
+                } header:{Text("过滤验证")} footer:{Text("请在选中的应用发起新连接。只有收到对应版本的检查记录后才显示已检查。")}
+                #if DEBUG
+                Section {
+                    Label("本机开发测试版",systemImage:"hammer")
+                } footer:{Text("仅用于在自己的设备上测试。系统仍需授权，安装后默认不选择任何 App。")}
+                #endif
                 Section("使用方法"){
                     Label("在「全部」中搜索应用名称。",systemImage:"1.circle.fill")
                     Label("打开右侧开关，拦截 BT 文件上传和下载。",systemImage:"2.circle.fill")
@@ -165,7 +188,7 @@ private func moment(_ date:Date?)->String {
     if !item.enabled {return "未开启"}
     if model.busy {return "正在确认"}
     if !model.operational {return "过滤已暂停"}
-    return item.confirmed ? "已检查新连接" : "已开启，等待新连接"
+    return item.confirmed ? "已检查新连接" : "已选择，等待检查"
 }
 private struct Details:View {
     let id:String
@@ -324,12 +347,12 @@ private struct Dashboard:View {
             Spacer(minLength:0)
             Button {options=true} label:{
                 HStack(spacing:5){
-                    Image(systemName:model.operational ? (model.active.isEmpty ? "shield" : "checkmark.shield.fill") : "shield.slash")
+                    Image(systemName:model.operational ? (model.confirmedCount>0 ? "checkmark.shield.fill" : "shield") : "shield.slash")
                     Text(tiny && model.operational ? (model.active.isEmpty ? "未选择" : "已选 \(model.active.count)") : model.state).font(.subheadline.weight(.medium)).lineLimit(1).minimumScaleFactor(0.75)
                     if !tiny { Image(systemName:"chevron.down").font(.caption2.bold()) }
-                }.foregroundColor(model.operational ? (model.active.isEmpty ? Color.blue : Color.teal) : Color.orange)
+                }.foregroundColor(model.operational ? (model.confirmedCount>0 ? Color.teal : Color.blue) : Color.orange)
                  .padding(.horizontal,tiny ? 6:11).padding(.vertical,8)
-                 .background((model.operational ? (model.active.isEmpty ? Color.blue : Color.teal) : Color.orange).opacity(0.11),in:Capsule())
+                 .background((model.operational ? (model.confirmedCount>0 ? Color.teal : Color.blue) : Color.orange).opacity(0.11),in:Capsule())
                  .frame(minHeight:44)
             }.buttonStyle(.plain).fixedSize(horizontal:true,vertical:false).accessibilityHint("打开护栏设置")
         }
@@ -356,7 +379,7 @@ private struct Dashboard:View {
     private var empty:some View {
         VStack(spacing:10){
             Image(systemName:search.isEmpty ? page.symbol : "magnifyingglass").font(.largeTitle).foregroundColor(.secondary)
-            Text(!search.isEmpty ? "没有匹配结果" : (page == .active ? "还没有开启拦截的 App" : page == .log ? "还没有拒绝记录" : "暂无应用")).font(.headline)
+            Text(!search.isEmpty ? "没有匹配结果" : (page == .active ? "还没有选择 App" : page == .log ? "还没有拒绝记录" : "暂无应用")).font(.headline)
             Text(!search.isEmpty ? "试试应用名或标识。首次联网后，护栏会更新列表。" : page == .log ? "有拒绝记录时会出现在这里。" : page == .all || page == .tools ? "系统提供应用列表或新连接的来源后，会显示在这里。" : "在「全部」中打开应用旁的开关。").font(.subheadline).foregroundColor(.secondary).multilineTextAlignment(.center)
             if !search.isEmpty || page != .all {Button("查看全部 App"){choose(.all)}.buttonStyle(.bordered)}
         }.frame(maxWidth:.infinity).padding(24)
