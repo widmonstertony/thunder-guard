@@ -39,3 +39,10 @@ Generate the default policy with `python3 Sources/guard.py prepare`, back up, th
 Requires macOS 14+, Xcode command-line tools, and Python 3. Build the controller with `./build.sh`. Run `python3 -m unittest discover -s Tests -v` for rule-builder and network-sampler tests. Test decision parsing with `swiftc -parse-as-library -swift-version 5 -module-cache-path Build/ModuleCache -framework SwiftUI Sources/DecisionStore.swift Tests/test_decisions.swift -o Build/test-decisions && Build/test-decisions`. To create a local Release package, place an original signed LuLu v4.5.3 app in `/Applications/LuLu.app` or `Build/LuLu-4.5.3-backup.app` and run `./package-release.sh`.
 
 Thunder Guard's code is GPL-3.0. See [LICENSE.md](LICENSE.md) and [UPSTREAM.md](UPSTREAM.md).
+
+
+## Software license
+
+As an additional licensing option, independently authored standalone Thunder Guard code by widmonstertony under Sources/ may be used, modified and distributed commercially under the [MIT License](Sources/LICENSE-MIT). Keep the copyright and permission notice in all copies or substantial portions of the software.
+
+The existing GPL-3.0 grant remains available. This MIT option excludes upstream code, LuLu, Netiquette, all derived or integrated builds and bundled binaries. The existing terms and notices in [UPSTREAM.md](UPSTREAM.md) and [LICENSE.md](LICENSE.md) remain in force for those distributions.
